@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+import https from 'https';
 import onlinePaymentsSdk from 'onlinepayments-sdk-nodejs';
 
 /**
@@ -7,6 +9,41 @@ import onlinePaymentsSdk from 'onlinepayments-sdk-nodejs';
  */
 
 let sdkClient = null;
+let sdkClientKey = '';
+
+const DEFAULT_GATEWAY_TIMEOUT_MS = 15000;
+
+const getGatewayTimeoutMs = () => {
+    const parsed = Number(process.env.ANZ_REQUEST_TIMEOUT_MS);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GATEWAY_TIMEOUT_MS;
+};
+
+/**
+ * Bound any gateway SDK request so stalled sockets never hang Express handlers indefinitely.
+ */
+const withTimeout = (promise, timeoutMs, operationName) => {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            const err = new Error(`ANZ Worldline ${operationName} timed out after ${timeoutMs}ms`);
+            err.code = 'GATEWAY_TIMEOUT';
+            reject(err);
+        }, timeoutMs);
+    });
+
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+};
+
+const extractGatewayErrorMessage = (response, fallbackMessage = 'ANZ Worldline Gateway error') => {
+    const errObj = response?.body?.errors?.[0];
+    if (errObj) {
+        return errObj.message || errObj.id || errObj.code || fallbackMessage;
+    }
+    if (response?.status) {
+        return `${fallbackMessage} (HTTP ${response.status})`;
+    }
+    return fallbackMessage;
+};
 
 /**
  * Mask credential string for safe diagnostic logging
@@ -59,7 +96,7 @@ export const getCredentials = () => {
         : 'payment.preprod.anzworldline-solutions.com.au';
 
     const configuredEndpoint = process.env.ANZ_API_ENDPOINT || process.env.ANZ_WORLDLINE_API_ENDPOINT;
-    let rawEndpoint = configuredEndpoint ? configuredEndpoint : defaultEndpoint;
+    const rawEndpoint = configuredEndpoint ? configuredEndpoint : defaultEndpoint;
 
     const host = rawEndpoint
         .replace(/^https?:\/\//i, '')
@@ -95,7 +132,7 @@ export const verifyAnzWorldlineConfig = () => {
         return {
             isValid: false,
             missingVars: missingOrInvalid,
-            message: `ANZ Worldline Gateway Configuration Error: Missing required environment variable(s): ${missingOrInvalid.join(', ')}. Please update server/.env with valid credentials.`
+            message: `ANZ Worldline Gateway Configuration Error: Missing required environment variable(s): ${missingOrInvalid.join(', ')}. Please update server/.env with valid credentials.`,
         };
     }
 
@@ -122,9 +159,10 @@ export const verifyAnzWorldlineConfig = () => {
  * Initialize ANZ Worldline SDK Client
  */
 const getSdkClient = () => {
-    if (sdkClient) return sdkClient;
-
     const { isProd, apiKeyId, secretApiKey, merchantId, host } = getCredentials();
+    const currentKey = `${host}|${merchantId || ''}|${apiKeyId || ''}`;
+    if (sdkClient && sdkClientKey === currentKey) return sdkClient;
+
     const verification = verifyAnzWorldlineConfig();
 
     if (!verification.isValid) {
@@ -140,12 +178,83 @@ const getSdkClient = () => {
             apiKeyId,
             secretApiKey,
             integrator: 'AussieSmartEnergy',
+            connectionOptions: {
+                agent: new https.Agent({
+                    keepAlive: true,
+                    timeout: getGatewayTimeoutMs(),
+                }),
+            },
         });
+        sdkClientKey = currentKey;
         console.log(`✅ [ANZ Worldline SDK] Client initialized for https://${host}/ (Merchant: ${maskCredential(merchantId)})`);
         return sdkClient;
     } catch (err) {
         console.error('❌ [ANZ Worldline SDK] Failed to initialize SDK client:', err.message);
         return null;
+    }
+};
+
+/**
+ * Test-only helper to inject a mock SDK client during automated verification.
+ */
+export const __setSdkClientForTests = (client) => {
+    sdkClient = client;
+    if (client) {
+        const { apiKeyId, merchantId, host } = getCredentials();
+        sdkClientKey = `${host}|${merchantId || ''}|${apiKeyId || ''}`;
+    } else {
+        sdkClientKey = '';
+    }
+};
+
+/**
+ * Idempotently capture an authorized payment in PENDING_CAPTURE state.
+ */
+export const captureAuthorizedPayment = async (client, merchantId, paymentId, alreadyCaptured = false) => {
+    if (!client || !merchantId || !paymentId) {
+        return { attempted: false, captured: false, alreadyCaptured };
+    }
+    if (alreadyCaptured) {
+        return { attempted: false, captured: true, alreadyCaptured: true, status: 'CAPTURE_REQUESTED' };
+    }
+
+    try {
+        console.log(`⚡ [ANZ Worldline API] Auto-capturing authorized payment ${paymentId}...`);
+        const capRes = await withTimeout(
+            client.payments.capturePayment(
+                merchantId,
+                paymentId,
+                { isFinal: true },
+                { idempotence: { key: `cap_${paymentId}`.slice(0, 40) } }
+            ),
+            getGatewayTimeoutMs(),
+            'capturePayment'
+        );
+
+        if (capRes?.isSuccess === false) {
+            const errId = capRes?.body?.errors?.[0]?.id || '';
+            const errMsg = extractGatewayErrorMessage(capRes, 'Capture request rejected');
+            // 409 / already captured means funds were already captured by ANZ or an earlier call
+            if (capRes.status === 409 || String(errId).includes('ALREADY') || String(errId).includes('NOT_ALLOWED')) {
+                console.warn(`ℹ️ [ANZ Worldline API] Capture already processed or not needed for ${paymentId}: ${errMsg}`);
+                return { attempted: true, captured: false, alreadyCapturedOrSettled: true, error: errMsg, response: capRes };
+            }
+            console.warn(`⚠️ [ANZ Worldline API] Auto-capture returned error for ${paymentId}: ${errMsg}`);
+            return { attempted: true, captured: false, error: errMsg, response: capRes };
+        }
+
+        const captureStatus = capRes?.body?.status || 'CAPTURE_REQUESTED';
+        console.log(`✅ [ANZ Worldline API] Auto-capture successful for ${paymentId}: ${captureStatus}`);
+        return {
+            attempted: true,
+            captured: true,
+            status: captureStatus,
+            captureId: capRes?.body?.id || '',
+            response: capRes,
+        };
+    } catch (capErr) {
+        console.warn(`⚠️ [ANZ Worldline API] Auto-capture exception for ${paymentId}:`, capErr.message);
+        return { attempted: true, captured: false, error: capErr.message };
     }
 };
 
@@ -161,16 +270,15 @@ export const createHostedCheckoutSession = async ({
     packageDetails = {},
     projectNumber = '',
 }) => {
-    const { isProd, isSimulation, merchantId, host } = getCredentials();
+    const { isSimulation, merchantId, host } = getCredentials();
     const verification = verifyAnzWorldlineConfig();
 
-    // In Production mode, configuration MUST be valid
+    // In Production or Sandbox mode, configuration MUST be valid
     if (!verification.isValid && !isSimulation) {
         throw new Error(verification.message);
     }
 
     const client = getSdkClient();
-
     const formattedProjectNumber = projectNumber || orderId;
 
     const createHostedCheckoutRequest = {
@@ -216,58 +324,63 @@ export const createHostedCheckoutSession = async ({
     if (client) {
         try {
             console.log(`📡 [ANZ Worldline API] Requesting createHostedCheckout for Merchant ${maskCredential(merchantId)} on host ${host}...`);
-            const response = await client.hostedCheckout.createHostedCheckout(
-                merchantId,
-                createHostedCheckoutRequest,
-                null
+            const response = await withTimeout(
+                client.hostedCheckout.createHostedCheckout(
+                    merchantId,
+                    createHostedCheckoutRequest,
+                    { idempotence: { key: String(orderId).slice(0, 40) } }
+                ),
+                getGatewayTimeoutMs(),
+                'createHostedCheckout'
             );
 
-            console.log('✅ [ANZ Worldline API] CreateHostedCheckout Response:', JSON.stringify(response, null, 2));
-
-            const body = response?.body || response;
-            if (body && (body.redirectUrl || body.hostedCheckoutRedirectUrl || body.hostedCheckoutId || body.partialRedirectUrl)) {
-                let redirectUrl = body.redirectUrl || body.hostedCheckoutRedirectUrl;
-                if (!redirectUrl && body.partialRedirectUrl) {
-                    const cleanPartial = body.partialRedirectUrl.replace(/^\//, '');
-                    if (cleanPartial.startsWith('http://') || cleanPartial.startsWith('https://')) {
-                        redirectUrl = cleanPartial;
-                    } else if (cleanPartial.startsWith(host)) {
-                        redirectUrl = `https://${cleanPartial}`;
-                    } else {
-                        redirectUrl = `https://${host}/${cleanPartial}`;
+            if (response?.isSuccess === false) {
+                const apiErrMsg = extractGatewayErrorMessage(response, `ANZ Worldline API Error (Status ${response?.status || 403})`);
+                if (!isSimulation) {
+                    throw new Error(`ANZ Worldline API Gateway Error: ${apiErrMsg}`);
+                }
+                console.warn(`⚠️ [ANZ Worldline Development Notice] Gateway returned ${apiErrMsg}. Development simulation active.`);
+            } else {
+                const body = response?.body || response;
+                if (body && (body.redirectUrl || body.hostedCheckoutRedirectUrl || body.hostedCheckoutId || body.partialRedirectUrl)) {
+                    let redirectUrl = body.redirectUrl || body.hostedCheckoutRedirectUrl;
+                    if (!redirectUrl && body.partialRedirectUrl) {
+                        const cleanPartial = body.partialRedirectUrl.replace(/^\//, '');
+                        if (cleanPartial.startsWith('http://') || cleanPartial.startsWith('https://')) {
+                            redirectUrl = cleanPartial;
+                        } else if (cleanPartial.startsWith(host)) {
+                            redirectUrl = `https://${cleanPartial}`;
+                        } else {
+                            redirectUrl = `https://${host}/${cleanPartial}`;
+                        }
+                    } else if (redirectUrl && !redirectUrl.startsWith('http')) {
+                        redirectUrl = `https://${host}/${redirectUrl.replace(/^\//, '')}`;
                     }
-                } else if (redirectUrl && !redirectUrl.startsWith('http')) {
-                    redirectUrl = `https://${host}/${redirectUrl.replace(/^\//, '')}`;
+
+                    return {
+                        hostedCheckoutId: body.hostedCheckoutId,
+                        partialRedirectUrl: body.partialRedirectUrl || '',
+                        redirectUrl,
+                        RETURNMAC: body.RETURNMAC || '',
+                        isMock: false,
+                        raw: response,
+                    };
                 }
 
-                return {
-                    hostedCheckoutId: body.hostedCheckoutId,
-                    partialRedirectUrl: body.partialRedirectUrl || '',
-                    redirectUrl,
-                    RETURNMAC: body.RETURNMAC || '',
-                    isMock: false,
-                    raw: response,
-                };
+                const apiErrMsg = extractGatewayErrorMessage(response, `ANZ Worldline API Error (Status ${response?.status || 403})`);
+                if (!isSimulation) {
+                    throw new Error(`ANZ Worldline API Gateway Error: ${apiErrMsg}`);
+                }
+                console.warn(`⚠️ [ANZ Worldline Development Notice] Gateway returned ${apiErrMsg}. Development simulation active.`);
             }
-
-            const apiErrMsg = response?.body?.errors?.[0]?.message || response?.body?.errors?.[0]?.id || `ANZ Worldline API Error (Status ${response?.status || 403})`;
-
-            // In Production or real API mode, NEVER fall back to simulator
-            if (!isSimulation) {
-                throw new Error(`ANZ Worldline API Gateway Error: ${apiErrMsg}`);
-            }
-
-            console.warn(`⚠️ [ANZ Worldline Development Notice] Gateway returned ${apiErrMsg}. Development simulation active.`);
         } catch (error) {
             console.error('❌ [ANZ Worldline API] CreateHostedCheckout Exception:', error?.response || error?.message || error);
 
-            // If NOT explicitly in PAYMENT_MODE=simulation, rethrow the error
             if (!isSimulation) {
                 throw new Error(error?.message || 'ANZ Worldline Payment Gateway communication failed.');
             }
         }
     } else if (!isSimulation) {
-        // SDK Client is null and not in simulation mode
         throw new Error(`ANZ Worldline Payment Gateway is unavailable. ${verification.message}`);
     }
 
@@ -296,9 +409,76 @@ export const createHostedCheckoutSession = async ({
 };
 
 /**
+ * Retrieve direct Payment status by ANZ Payment/Transaction ID via GetPayment API
+ */
+export const getPaymentByIdFromGateway = async (transactionId, options = {}) => {
+    if (!transactionId) {
+        throw new Error('Transaction ID is required to fetch payment details.');
+    }
+
+    const { isSimulation, merchantId } = getCredentials();
+    if (isSimulation && transactionId.startsWith('txn_sim_')) {
+        return {
+            status: 'SUCCESS',
+            rawStatus: 'CAPTURED',
+            transactionId,
+            isMock: true,
+        };
+    }
+
+    const client = getSdkClient();
+    if (!client) {
+        throw new Error('ANZ Worldline Gateway client is not configured on backend.');
+    }
+
+    const response = await withTimeout(
+        client.payments.getPayment(merchantId, transactionId),
+        getGatewayTimeoutMs(),
+        'getPayment'
+    );
+
+    if (!response || response.isSuccess === false) {
+        throw new Error(extractGatewayErrorMessage(response, 'Failed to retrieve payment from ANZ Worldline'));
+    }
+
+    const paymentObj = response.body || response;
+    let rawStatus = paymentObj.status || paymentObj.statusOutput?.statusCategory || '';
+    let captureResult = null;
+
+    if (
+        paymentObj.id &&
+        String(paymentObj.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
+        paymentObj.statusOutput?.isAuthorized
+    ) {
+        captureResult = await captureAuthorizedPayment(
+            client,
+            merchantId,
+            paymentObj.id,
+            Boolean(options.alreadyCaptured)
+        );
+        if (captureResult.captured && captureResult.status) {
+            rawStatus = captureResult.status;
+        }
+    }
+
+    const mappedStatus = mapWorldlineStatusToInternal(rawStatus, { createdPaymentOutput: { payment: paymentObj } }, {
+        captureSucceeded: Boolean(captureResult?.captured || options.alreadyCaptured),
+    });
+
+    return {
+        status: mappedStatus,
+        rawStatus,
+        transactionId: paymentObj.id || transactionId,
+        captureTriggered: Boolean(captureResult?.captured),
+        response,
+        isMock: false,
+    };
+};
+
+/**
  * Retrieve transaction status from ANZ Worldline GetHostedCheckout API
  */
-export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}) => {
+export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}, options = {}) => {
     if (!hostedCheckoutId) {
         throw new Error('Hosted Checkout ID is required to fetch status.');
     }
@@ -313,6 +493,7 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
             if (['CANCELLED', 'FAILED', 'SUCCESS', 'PENDING'].includes(qStatus)) {
                 return {
                     status: qStatus,
+                    rawStatus: qStatus,
                     statusOutput: { statusCode: qStatus === 'SUCCESS' ? 9 : 0, statusCategory: qStatus },
                     transactionId: `txn_sim_${qStatus.toLowerCase()}_${Date.now()}`,
                     isMock: true,
@@ -323,6 +504,7 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
         if (hostedCheckoutId.startsWith('hc_')) {
             return {
                 status: 'SUCCESS',
+                rawStatus: 'CAPTURED',
                 statusOutput: { statusCode: 9, statusCategory: 'COMPLETED' },
                 transactionId: `txn_sim_${Date.now()}`,
                 isMock: true,
@@ -335,32 +517,65 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
     }
 
     try {
-        const response = await client.hostedCheckout.getHostedCheckout(merchantId, hostedCheckoutId);
+        const response = await withTimeout(
+            client.hostedCheckout.getHostedCheckout(merchantId, hostedCheckoutId),
+            getGatewayTimeoutMs(),
+            'getHostedCheckout'
+        );
 
-        console.log(`✅ [ANZ Worldline API] GetHostedCheckout Status for ${hostedCheckoutId}:`, JSON.stringify(response, null, 2));
+        console.log(`✅ [ANZ Worldline API] GetHostedCheckout Status for ${hostedCheckoutId}: HTTP ${response?.status ?? 200} (isSuccess=${response?.isSuccess !== false})`);
+
+        if (!response || response.isSuccess === false) {
+            if (options.existingTransactionId) {
+                console.warn(`⚠️ [ANZ Worldline API] GetHostedCheckout failed for ${hostedCheckoutId}; falling back to GetPayment(${options.existingTransactionId}).`);
+                return await getPaymentByIdFromGateway(options.existingTransactionId, options);
+            }
+            throw new Error(extractGatewayErrorMessage(response, 'ANZ Worldline GetHostedCheckout returned an error'));
+        }
 
         const body = response?.body || response;
         const createdPayment = body.createdPaymentOutput?.payment;
-        const transactionId = createdPayment?.id || body.paymentId || hostedCheckoutId;
+        const transactionId = createdPayment?.id || body.paymentId || options.existingTransactionId || '';
 
-        // Auto-capture safety check: if payment is authorized but in PENDING_CAPTURE, trigger capture so funds settle
-        if (client && createdPayment?.id && createdPayment?.status === 'PENDING_CAPTURE' && createdPayment?.statusOutput?.isAuthorized) {
+        // If hosted checkout shows PAYMENT_CREATED without embedded payment details, check GetPayment directly if we have an ID
+        if (!createdPayment && options.existingTransactionId) {
             try {
-                console.log(`⚡ [ANZ Worldline API] Auto-capturing authorized payment ${createdPayment.id}...`);
-                const capRes = await client.payments.capturePayment(merchantId, createdPayment.id, { isFinal: true });
-                console.log(`✅ [ANZ Worldline API] Auto-capture successful:`, capRes?.body?.status);
-            } catch (capErr) {
-                console.warn(`⚠️ [ANZ Worldline API] Auto-capture note:`, capErr.message);
+                return await getPaymentByIdFromGateway(options.existingTransactionId, options);
+            } catch (fallbackErr) {
+                console.warn('⚠️ [ANZ Worldline API] GetPayment fallback note:', fallbackErr.message);
             }
         }
 
-        const rawStatus = createdPayment?.status || body.createdPaymentOutput?.paymentStatusCategory || body.status || '';
-        const mappedStatus = mapWorldlineStatusToInternal(rawStatus, body);
+        let rawStatus = createdPayment?.status || body.createdPaymentOutput?.paymentStatusCategory || body.status || '';
+        let captureResult = null;
+
+        // Auto-capture safety check: if payment is authorized in PENDING_CAPTURE, trigger idempotent capture
+        if (
+            createdPayment?.id &&
+            String(createdPayment.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
+            createdPayment.statusOutput?.isAuthorized
+        ) {
+            captureResult = await captureAuthorizedPayment(
+                client,
+                merchantId,
+                createdPayment.id,
+                Boolean(options.alreadyCaptured)
+            );
+            if (captureResult.captured && captureResult.status) {
+                rawStatus = captureResult.status;
+            }
+        }
+
+        const mappedStatus = mapWorldlineStatusToInternal(rawStatus, body, {
+            captureSucceeded: Boolean(captureResult?.captured || options.alreadyCaptured),
+        });
 
         return {
             status: mappedStatus,
             rawStatus,
             transactionId,
+            captureTriggered: Boolean(captureResult?.captured),
+            captureError: captureResult?.error || '',
             response,
             isMock: false,
         };
@@ -373,85 +588,206 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
 /**
  * Map ANZ Worldline status strings to internal system payment status
  */
-export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
-    // 1. Check top-level paymentStatusCategory
-    const category = (
-        responseObj.createdPaymentOutput?.paymentStatusCategory ||
-        responseObj.paymentStatusCategory ||
+export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}, options = {}) => {
+    const checkoutStatus = String(responseObj?.status || '').toUpperCase();
+    const category = String(
+        responseObj?.createdPaymentOutput?.paymentStatusCategory ||
+        responseObj?.paymentStatusCategory ||
         ''
     ).toUpperCase();
 
-    if (category === 'SUCCESSFUL') {
-        return 'SUCCESS';
-    }
+    const createdPayment =
+        responseObj?.createdPaymentOutput?.payment ||
+        responseObj?.payment ||
+        (responseObj?.statusOutput ? responseObj : null);
 
-    // 2. Check inner payment object
-    const createdPayment = responseObj.createdPaymentOutput?.payment;
-    if (createdPayment) {
-        const pStatus = (createdPayment.status || '').toUpperCase();
-        if (['PAID', 'CAPTURED', 'CAPTURE_REQUESTED', 'PENDING_CAPTURE', '9', '91', 'COMPLETED'].includes(pStatus)) {
-            return 'SUCCESS';
-        }
-        if (createdPayment.statusOutput?.isAuthorized) {
-            return 'SUCCESS';
-        }
-    }
+    const pStatus = String(createdPayment?.status || '').toUpperCase();
+    const statusCategory = String(
+        createdPayment?.statusOutput?.statusCategory ||
+        responseObj?.statusOutput?.statusCategory ||
+        ''
+    ).toUpperCase();
+    const statusCode = createdPayment?.statusOutput?.statusCode ?? responseObj?.statusOutput?.statusCode;
+    const statusUpper = String(rawStatus || '').toUpperCase();
 
-    const statusUpper = (rawStatus || '').toUpperCase();
-
-    if (['PAID', 'CAPTURED', 'CAPTURE_REQUESTED', 'PENDING_CAPTURE', '9', '91', 'PAYMENT_CREATED_SUCCESS', 'COMPLETED'].includes(statusUpper)) {
-        return 'SUCCESS';
-    }
-    if (['CANCELLED', 'CANCELLED_BY_CONSUMER', 'CANCELLED_BY_MERCHANT'].includes(statusUpper)) {
-        return 'CANCELLED';
-    }
-    if (['REJECTED', 'REJECTED_CAPTURE', 'FAILED'].includes(statusUpper)) {
-        return 'FAILED';
-    }
-    if (['REFUNDED', 'REFUND_REQUESTED'].includes(statusUpper)) {
+    // 1. Refunded states
+    if (
+        ['REFUNDED', 'REFUND_REQUESTED', 'REFUNDED_BY_MERCHANT'].includes(pStatus) ||
+        ['REFUNDED', 'REFUND_REQUESTED', 'REFUNDED_BY_MERCHANT'].includes(statusUpper) ||
+        statusUpper.includes('REFUND')
+    ) {
         return 'REFUNDED';
     }
-    if (['IN_PROGRESS', 'PAYMENT_CREATED', 'PENDING_PAYMENT', 'WAITING_FOR_PAYMENT', 'REDIRECTED'].includes(statusUpper)) {
+
+    // 2. Cancelled states
+    const cancelledTokens = [
+        'CANCELLED',
+        'CANCELLED_BY_CONSUMER',
+        'CANCELLED_BY_MERCHANT',
+        'CLIENT_NOT_ELIGIBLE_FOR_SELECTED_PAYMENT_PRODUCT',
+    ];
+    if (
+        cancelledTokens.includes(pStatus) ||
+        cancelledTokens.includes(statusUpper) ||
+        cancelledTokens.includes(checkoutStatus) ||
+        cancelledTokens.includes(category) ||
+        statusUpper.includes('CANCELLED')
+    ) {
+        return 'CANCELLED';
+    }
+
+    // 3. Failed / Rejected / Reversed states
+    const failedTokens = ['REJECTED', 'REJECTED_CAPTURE', 'FAILED', 'REVERSED', 'CHARGEBACKED', 'UNSUCCESSFUL'];
+    if (
+        failedTokens.includes(pStatus) ||
+        failedTokens.includes(statusUpper) ||
+        failedTokens.includes(category) ||
+        failedTokens.includes(statusCategory) ||
+        statusUpper.includes('REJECTED') ||
+        statusUpper.includes('FAILED')
+    ) {
+        return 'FAILED';
+    }
+
+    // 4. Confirmed / Captured / Paid states
+    const successTokens = ['PAID', 'CAPTURED', 'CAPTURE_REQUESTED', 'COMPLETED', 'PAYMENT_CREATED_SUCCESS', '9', '91', '900'];
+    if (
+        category === 'SUCCESSFUL' ||
+        statusCategory === 'COMPLETED' ||
+        successTokens.includes(pStatus) ||
+        successTokens.includes(statusUpper) ||
+        statusCode === 9 ||
+        statusCode === 91 ||
+        statusUpper.endsWith('.PAID') ||
+        statusUpper.endsWith('.CAPTURED') ||
+        statusUpper.endsWith('.CAPTURE_REQUESTED')
+    ) {
+        return 'SUCCESS';
+    }
+
+    // 5. Authorized awaiting capture (PENDING_CAPTURE)
+    if (pStatus === 'PENDING_CAPTURE' || statusUpper === 'PENDING_CAPTURE' || statusUpper.endsWith('.PENDING_CAPTURE')) {
+        if (options.captureSucceeded) {
+            return 'SUCCESS';
+        }
+        return 'PENDING';
+    }
+
+    // 6. Explicitly pending / in-progress states
+    const pendingTokens = [
+        'IN_PROGRESS',
+        'PAYMENT_CREATED',
+        'PENDING_PAYMENT',
+        'WAITING_FOR_PAYMENT',
+        'REDIRECTED',
+        'AUTHORIZATION_REQUESTED',
+        'PENDING_APPROVAL',
+        'PENDING_COMPLETION',
+        'PENDING_FRAUD_APPROVAL',
+        'PENDING_MERCHANT',
+        'PENDING_CONNECT_OR_3RD_PARTY',
+        'REQUIRES_APPROVAL',
+        'STATUS_UNKNOWN',
+    ];
+    if (pendingTokens.includes(pStatus) || pendingTokens.includes(statusUpper) || pendingTokens.includes(statusCategory)) {
         return 'PENDING';
     }
 
     return 'PENDING';
 };
 
+const safeTimingCompare = (a, b) => {
+    const bufA = Buffer.from(String(a), 'utf8');
+    const bufB = Buffer.from(String(b), 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+};
+
 /**
- * Verify ANZ Worldline Webhook signature
+ * Verify ANZ Worldline Webhook signature and return the verified/parsed event.
+ * Always awaits SDK verification and hashes exact rawBody bytes.
  */
-export const verifyWebhookSignature = (req) => {
+export const verifyAndParseWebhook = async (req) => {
     const { isProd } = getCredentials();
     const signature = req.headers['x-gcs-signature'] || req.headers['x-anz-signature'];
+    const keyId = req.headers['x-gcs-keyid'];
     const webhookSecret = process.env.ANZ_WORLDLINE_WEBHOOK_SECRET || process.env.ANZ_WEBHOOK_SECRET;
+
+    const rawBody = req.rawBody
+        ? req.rawBody
+        : Buffer.isBuffer(req.body)
+            ? req.body
+            : typeof req.body === 'string'
+                ? req.body
+                : JSON.stringify(req.body || {});
+
+    let parsedBody = req.body;
+    if (Buffer.isBuffer(req.body) || typeof req.body === 'string') {
+        try {
+            parsedBody = JSON.parse(req.body.toString('utf8'));
+        } catch {
+            return { valid: false, reason: 'Malformed webhook JSON payload.' };
+        }
+    }
 
     if (!signature || !webhookSecret) {
         if (isProd) {
             console.warn('⚠️ [ANZ Webhook Rejected] Missing signature header or secret key in production mode.');
-            return false;
+            return { valid: false, reason: 'Missing signature header or webhook secret in production mode.' };
         }
-        return true;
+        return { valid: true, event: parsedBody, unverifiedDev: true };
     }
 
-    try {
-        const webhooksHelper = onlinePaymentsSdk.webhooks.initWebhooksHelper({
-            secretKeyStore: {
+    // Standard Worldline / ANZ Online Payments webhook headers: X-GCS-Signature + X-GCS-KeyId
+    if (req.headers['x-gcs-signature'] && keyId) {
+        try {
+            const webhooksHelper = onlinePaymentsSdk.webhooks.init({
                 getSecretKey: async () => webhookSecret,
-            },
-        });
-        webhooksHelper.unmarshal(req.body, req.headers);
-        return true;
-    } catch (err) {
-        console.warn('⚠️ [ANZ Webhook Rejected] Signature verification failed:', err.message);
-        return false;
+            });
+            const event = await webhooksHelper.unmarshal(rawBody, req.headers);
+            return { valid: true, event };
+        } catch (err) {
+            console.warn('⚠️ [ANZ Webhook Rejected] SDK signature verification failed:', err.message);
+            return { valid: false, reason: err.message };
+        }
     }
+
+    // Fallback HMAC-SHA256 verification when custom header x-anz-signature is used without X-GCS-KeyId
+    try {
+        const expectedBase64 = crypto
+            .createHmac('sha256', webhookSecret)
+            .update(rawBody)
+            .digest('base64');
+        const expectedHex = crypto
+            .createHmac('sha256', webhookSecret)
+            .update(rawBody)
+            .digest('hex');
+
+        if (safeTimingCompare(signature, expectedBase64) || safeTimingCompare(signature, expectedHex)) {
+            return { valid: true, event: parsedBody };
+        }
+        console.warn('⚠️ [ANZ Webhook Rejected] HMAC signature mismatch.');
+        return { valid: false, reason: 'Signature mismatch.' };
+    } catch (err) {
+        console.warn('⚠️ [ANZ Webhook Rejected] Signature verification error:', err.message);
+        return { valid: false, reason: err.message };
+    }
+};
+
+/**
+ * Backward-compatible async signature check helper
+ */
+export const verifyWebhookSignature = async (req) => {
+    const result = await verifyAndParseWebhook(req);
+    return result.valid;
 };
 
 export default {
     createHostedCheckoutSession,
     getHostedCheckoutStatus,
+    getPaymentByIdFromGateway,
+    captureAuthorizedPayment,
     mapWorldlineStatusToInternal,
+    verifyAndParseWebhook,
     verifyWebhookSignature,
 };
-

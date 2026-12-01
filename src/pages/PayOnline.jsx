@@ -1,11 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion as m } from 'framer-motion';
 import { ShieldCheck, CreditCard, Lock, FileText, User, Mail, Phone, MapPin, DollarSign, ArrowRight, Loader2 } from 'lucide-react';
 import api from '../utils/api';
-import { SupportedPaymentLogos, ANZWorldlineLogo } from '../components/PaymentLogos';
+import { ANZWorldlineLogo } from '../components/PaymentLogos';
 import SEO from '../components/SEO';
 
 const MAX_PAYMENT_AMOUNT = 100000;
+
+const generateIdempotencyKey = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
 
 const PayOnline = () => {
   const [form, setForm] = useState({
@@ -21,10 +28,13 @@ const PayOnline = () => {
   const [errors, setErrors] = useState({});
   const [status, setStatus] = useState('idle'); // idle | loading | error
   const [serverMsg, setServerMsg] = useState('');
+  const isSubmittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(generateIdempotencyKey());
 
   useEffect(() => {
     // Reset loading status when page is restored from Back/Forward Cache (BFCache) or navigated back to
     const handlePageReset = () => {
+      isSubmittingRef.current = false;
       setStatus('idle');
     };
 
@@ -73,6 +83,9 @@ const PayOnline = () => {
     }
 
     setForm((prev) => ({ ...prev, [field]: rawVal }));
+    if (field === 'amount' || field === 'projectNumber') {
+      idempotencyKeyRef.current = generateIdempotencyKey();
+    }
     if (field !== 'amount' && errors[field]) {
       setErrors((prev) => ({ ...prev, [field]: '' }));
     }
@@ -130,11 +143,13 @@ const PayOnline = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
+
     const validationErrors = validate();
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
       setStatus('error');
-      
+
       const missing = [];
       if (validationErrors.amount) missing.push(validationErrors.amount);
       if (validationErrors.firstName) missing.push(validationErrors.firstName);
@@ -146,6 +161,7 @@ const PayOnline = () => {
       return;
     }
 
+    isSubmittingRef.current = true;
     setStatus('loading');
     setServerMsg('');
 
@@ -158,6 +174,7 @@ const PayOnline = () => {
         projectNumber: prjNum,
         amount: numAmount,
         currency: 'AUD',
+        idempotencyKey: idempotencyKeyRef.current,
         packageDetails: {
           title: `Project Payment - ${prjNum}`,
           packageId: 'custom-invoice',
@@ -168,22 +185,30 @@ const PayOnline = () => {
 
       if (response.data && response.data.success && response.data.data.redirectUrl) {
         // Redirect customer to official ANZ Worldline Hosted Checkout
-        window.location.href = response.data.data.redirectUrl;
+        window.location.assign(response.data.data.redirectUrl);
         // Fallback: reset status after 5 seconds if navigation stays on page or is returned to
         setTimeout(() => {
+          isSubmittingRef.current = false;
           setStatus('idle');
         }, 5000);
       } else {
+        isSubmittingRef.current = false;
         setStatus('error');
         setServerMsg('Failed to initialize ANZ Worldline Hosted Checkout session.');
       }
     } catch (err) {
       console.error('Pay Online submission error:', err);
+      isSubmittingRef.current = false;
+      const errData = err?.response?.data;
+      if (errData?.alreadyPaid && errData?.data?.paymentId) {
+        window.location.assign(`/payment/result?paymentId=${errData.data.paymentId}`);
+        return;
+      }
       setStatus('error');
       if (!err.response) {
         setServerMsg('Unable to connect to payment server. Please check your internet connection and try again.');
       } else {
-        setServerMsg(err?.response?.data?.message || 'Payment initiation failed. Please try again.');
+        setServerMsg(errData?.message || 'Payment initiation failed. Please try again.');
       }
     }
   };
@@ -389,15 +414,14 @@ const PayOnline = () => {
             )}
 
             {/* Payment Method Option Callout */}
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-3">
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/90">
               <div className="flex items-center justify-between text-xs font-bold text-slate-700">
                 <div className="flex items-center gap-2">
                   <ANZWorldlineLogo className="h-6 w-auto" />
-                  <span>Supported Payment Options</span>
+                  <span>ANZ Worldline Solutions</span>
                 </div>
                 <span className="text-emerald-600 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">Verified Partner</span>
               </div>
-              <SupportedPaymentLogos />
             </div>
 
             {/* Submit Button */}

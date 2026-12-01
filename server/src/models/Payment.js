@@ -54,9 +54,40 @@ const paymentSchema = new mongoose.Schema(
             trim: true,
             index: true,
         },
+        idempotencyKey: {
+            type: String,
+            trim: true,
+            index: true,
+            sparse: true,
+        },
         redirectUrl: {
             type: String,
             default: '',
+        },
+        gatewayStatus: {
+            type: String,
+            default: '',
+            trim: true,
+        },
+        captureRequested: {
+            type: Boolean,
+            default: false,
+        },
+        capturedAt: {
+            type: Date,
+            default: null,
+        },
+        lastVerifiedAt: {
+            type: Date,
+            default: null,
+        },
+        lastGatewayError: {
+            type: String,
+            default: '',
+        },
+        processedWebhookIds: {
+            type: [String],
+            default: [],
         },
         packageDetails: {
             title: { type: String, default: '' },

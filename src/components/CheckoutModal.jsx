@@ -1,8 +1,15 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, User, Mail, Phone, MapPin, ShieldCheck, Loader2, ArrowRight, CreditCard, Lock } from 'lucide-react';
 import api from '../utils/api';
 import { SupportedPaymentLogos, ANZWorldlineLogo } from './PaymentLogos';
+
+const generateIdempotencyKey = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+};
 
 const Field = ({ id, label, icon: Icon, type = 'text', placeholder, required, value, onChange, error, maxLength }) => (
   <div className="flex flex-col gap-1">
@@ -44,6 +51,8 @@ const CheckoutModal = ({
   const [errors, setErrors] = useState({});
   const [status, setStatus] = useState('idle'); // idle | loading | error
   const [serverMsg, setServerMsg] = useState('');
+  const isSubmittingRef = useRef(false);
+  const idempotencyKeyRef = useRef(generateIdempotencyKey());
 
   useEffect(() => {
     if (isOpen) {
@@ -51,11 +60,14 @@ const CheckoutModal = ({
       setErrors({});
       setStatus('idle');
       setServerMsg('');
+      isSubmittingRef.current = false;
+      idempotencyKeyRef.current = generateIdempotencyKey();
     }
   }, [isOpen]);
 
   useEffect(() => {
     const handlePageReset = () => {
+      isSubmittingRef.current = false;
       setStatus('idle');
     };
     window.addEventListener('pageshow', handlePageReset);
@@ -134,12 +146,15 @@ const CheckoutModal = ({
 
   const handlePaymentSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
+
     const errs = validate();
     if (Object.keys(errs).length) {
       setErrors(errs);
       return;
     }
 
+    isSubmittingRef.current = true;
     setStatus('loading');
     setServerMsg('');
 
@@ -149,22 +164,31 @@ const CheckoutModal = ({
         amount: packageDetails.price || 2499,
         currency: packageDetails.currency || 'AUD',
         packageDetails,
+        idempotencyKey: idempotencyKeyRef.current,
       });
 
       if (response.data && response.data.success && response.data.data.redirectUrl) {
         // Redirect customer to ANZ Worldline Hosted Checkout
-        window.location.href = response.data.data.redirectUrl;
+        window.location.assign(response.data.data.redirectUrl);
         setTimeout(() => {
+          isSubmittingRef.current = false;
           setStatus('idle');
         }, 5000);
       } else {
+        isSubmittingRef.current = false;
         setStatus('error');
         setServerMsg('Failed to initialize ANZ Worldline Hosted Checkout session.');
       }
     } catch (err) {
       console.error('Checkout error:', err);
+      isSubmittingRef.current = false;
+      const errData = err?.response?.data;
+      if (errData?.alreadyPaid && errData?.data?.paymentId) {
+        window.location.assign(`/payment/result?paymentId=${errData.data.paymentId}`);
+        return;
+      }
       setStatus('error');
-      setServerMsg(err?.response?.data?.message || 'Payment initiation failed. Please try again.');
+      setServerMsg(errData?.message || 'Payment initiation failed. Please try again.');
     }
   };
 

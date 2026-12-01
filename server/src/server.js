@@ -56,7 +56,13 @@ app.use(cors({
     credentials: true,
 }));
 app.use(morgan('dev'));
-app.use(express.json());
+app.use(express.json({
+    verify: (req, _res, buf) => {
+        if (req.originalUrl && req.originalUrl.startsWith('/api/payments/webhook')) {
+            req.rawBody = buf;
+        }
+    },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // Dynamic Technical SEO Routes (served before static files so search engines receive live XML/TXT)
