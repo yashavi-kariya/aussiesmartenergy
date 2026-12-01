@@ -35,18 +35,25 @@ const AdminPayments = () => {
 
   const [selectedPayment, setSelectedPayment] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState(null);
 
   const handleSyncPayment = async (payment) => {
     if (!payment) return;
     setSyncing(true);
+    setSyncFeedback(null);
     try {
       const res = await api.post(`/payments/${payment._id}/sync`);
       if (res.data?.success && res.data.data) {
         setSelectedPayment(res.data.data);
+        setSyncFeedback({ type: 'success', text: res.data.message || `Synced: ${res.data.data.status}` });
         fetchPayments();
       }
     } catch (err) {
       console.error('Error syncing payment with ANZ:', err);
+      setSyncFeedback({
+        type: 'error',
+        text: err.response?.data?.message || 'ANZ Gateway sync failed. Please try again.',
+      });
     } finally {
       setSyncing(false);
     }
@@ -345,7 +352,7 @@ const AdminPayments = () => {
                   {/* Actions */}
                   <div className="pt-3 border-t border-white/5 mt-auto">
                     <button
-                      onClick={() => setSelectedPayment(payment)}
+                      onClick={() => { setSelectedPayment(payment); setSyncFeedback(null); }}
                       className="w-full py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                       style={{ background: 'rgba(96,165,250,0.12)', border: '1px solid rgba(96,165,250,0.25)', color: '#60a5fa' }}
                     >
@@ -434,7 +441,7 @@ const AdminPayments = () => {
                     </td>
                     <td className="px-5 py-3.5 whitespace-nowrap text-right">
                       <button
-                        onClick={() => setSelectedPayment(payment)}
+                        onClick={() => { setSelectedPayment(payment); setSyncFeedback(null); }}
                         className="p-1.5 rounded-lg inline-flex items-center justify-center transition-all duration-150"
                         style={{ background: 'rgba(96,165,250,0.1)', border: '1px solid rgba(96,165,250,0.2)', color: '#60a5fa' }}
                         title="View Payment Details"
@@ -496,7 +503,7 @@ const AdminPayments = () => {
                   <span className="text-xs font-bold text-blue-200 uppercase tracking-wider">ANZ Worldline Transaction</span>
                   <h3 className="text-base sm:text-xl font-bold truncate">{selectedPayment.orderId}</h3>
                 </div>
-                <button onClick={() => setSelectedPayment(null)} className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0">
+                <button onClick={() => { setSelectedPayment(null); setSyncFeedback(null); }} className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0">
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -505,7 +512,17 @@ const AdminPayments = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                     <span className="text-[11px] sm:text-xs text-slate-400 font-bold uppercase">Status</span>
-                    <p className="font-extrabold text-sm sm:text-base mt-1" style={{ color: selectedPayment.status === 'SUCCESS' ? '#059669' : '#d97706' }}>
+                    <p
+                      className="font-extrabold text-sm sm:text-base mt-1"
+                      style={{
+                        color:
+                          selectedPayment.status === 'SUCCESS'
+                            ? '#059669'
+                            : selectedPayment.status === 'FAILED'
+                              ? '#dc2626'
+                              : '#d97706',
+                      }}
+                    >
                       {selectedPayment.status}
                     </p>
                   </div>
@@ -532,6 +549,18 @@ const AdminPayments = () => {
                   <p><strong>Transaction ID:</strong> <span className="font-mono text-[11px] sm:text-xs bg-slate-100 p-1 rounded break-all inline-block max-w-full">{selectedPayment.transactionId || 'N/A'}</span></p>
                   <p><strong>Created At:</strong> {formatDate(selectedPayment.createdAt)}</p>
                 </div>
+
+                {syncFeedback && (
+                  <div
+                    className={`p-3 rounded-xl text-xs font-semibold border ${
+                      syncFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                  >
+                    {syncFeedback.text}
+                  </div>
+                )}
               </div>
 
               <div className="p-3 sm:p-4 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
@@ -546,7 +575,7 @@ const AdminPayments = () => {
                   <span>{syncing ? 'Checking with ANZ...' : 'Sync Status with ANZ Bank'}</span>
                 </button>
 
-                <button onClick={() => setSelectedPayment(null)} className="px-5 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 font-bold text-slate-700 text-xs sm:text-sm text-center">
+                <button onClick={() => { setSelectedPayment(null); setSyncFeedback(null); }} className="px-5 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 font-bold text-slate-700 text-xs sm:text-sm text-center">
                   Close
                 </button>
               </div>

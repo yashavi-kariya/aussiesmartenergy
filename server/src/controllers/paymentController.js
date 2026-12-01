@@ -131,10 +131,11 @@ const formatPaymentResponse = (payment, extra = {}) => ({
     status: payment.status,
     gatewayStatus: payment.gatewayStatus || '',
     transactionId: payment.transactionId || '',
-    hostedCheckoutId: payment.hostedCheckoutId || '',
     amount: payment.amount,
     currency: payment.currency,
-    customer: payment.customer,
+    customer: {
+        firstName: payment.customer?.firstName || '',
+    },
     packageDetails: payment.packageDetails,
     lastVerifiedAt: payment.lastVerifiedAt || null,
     createdAt: payment.createdAt,
@@ -215,7 +216,21 @@ export const createPayment = async (req, res, next) => {
             });
         }
 
+        const normalizedCurrency = String(currency || 'AUD').trim().toUpperCase();
+        if (normalizedCurrency !== 'AUD') {
+            return res.status(400).json({
+                success: false,
+                message: 'Only AUD currency is supported.',
+            });
+        }
+
         const amountInCents = Math.round(validatedAmount * 100);
+        if (amountInCents < 100) {
+            return res.status(400).json({
+                success: false,
+                message: 'Minimum payment amount is $1.00 AUD.',
+            });
+        }
         const normalizedEmail = email.trim().toLowerCase();
         const normalizedProjectNumber = (projectNumber || '').trim();
 
@@ -408,7 +423,8 @@ export const createPayment = async (req, res, next) => {
 };
 
 /**
- * Find a payment record by Mongo _id, hostedCheckoutId, orderId, or projectNumber.
+ * Find a payment record by Mongo _id, hostedCheckoutId, orderId, or transactionId.
+ * Excludes short user-supplied projectNumber on public lookups to prevent enumeration.
  */
 const findPaymentByIdentifier = async (paymentId, queryCheckoutId = '') => {
     if (paymentId && paymentId !== 'undefined' && /^[0-9a-fA-F]{24}$/.test(paymentId)) {
@@ -422,8 +438,7 @@ const findPaymentByIdentifier = async (paymentId, queryCheckoutId = '') => {
     return (
         (await Payment.findOne({ hostedCheckoutId: lookupId })) ||
         (await Payment.findOne({ orderId: lookupId })) ||
-        (await Payment.findOne({ transactionId: lookupId })) ||
-        (await Payment.findOne({ projectNumber: lookupId }).sort({ createdAt: -1 }))
+        (await Payment.findOne({ transactionId: lookupId }))
     );
 };
 
@@ -654,7 +669,9 @@ export const getAdminPayments = async (req, res, next) => {
             ];
         }
 
-        const sort = { [sortBy]: sortOrder === 'asc' ? 1 : -1 };
+        const ALLOWED_SORT_FIELDS = ['createdAt', 'updatedAt', 'amount', 'status', 'orderId'];
+        const safeSortBy = ALLOWED_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
+        const sort = { [safeSortBy]: sortOrder === 'asc' ? 1 : -1 };
 
         const [payments, total, statsAgg] = await Promise.all([
             Payment.find(filter).sort(sort).skip(skip).limit(limitNum),

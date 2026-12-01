@@ -31,6 +31,9 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// Respect X-Forwarded-For behind Render/reverse proxies for accurate rate limiting
+app.set('trust proxy', 1);
+
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
