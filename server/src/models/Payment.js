@@ -58,6 +58,7 @@ const paymentSchema = new mongoose.Schema(
             type: String,
             trim: true,
             index: true,
+            unique: true,
             sparse: true,
         },
         redirectUrl: {
@@ -81,9 +82,25 @@ const paymentSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+        lastSyncAttemptAt: {
+            type: Date,
+            default: null,
+        },
         lastGatewayError: {
             type: String,
             default: '',
+        },
+        confirmationEmailSent: {
+            type: Boolean,
+            default: false,
+        },
+        confirmationEmailSentAt: {
+            type: Date,
+            default: null,
+        },
+        adminAlertSentAt: {
+            type: Date,
+            default: null,
         },
         processedWebhookIds: {
             type: [String],

@@ -409,11 +409,67 @@ export const createHostedCheckoutSession = async ({
 };
 
 /**
+ * Re-query GetPayment after an automatic capture so the live ANZ status (CAPTURED / CAPTURE_REQUESTED) is captured.
+ */
+const resolvePaymentWithAutoCapture = async (client, merchantId, paymentObj, options = {}) => {
+    let effectivePayment = paymentObj;
+    let rawStatus = effectivePayment?.status || '';
+    let captureResult = null;
+
+    if (
+        effectivePayment?.id &&
+        String(effectivePayment.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
+        effectivePayment.statusOutput?.isAuthorized !== false
+    ) {
+        captureResult = await captureAuthorizedPayment(
+            client,
+            merchantId,
+            effectivePayment.id,
+            Boolean(options.alreadyCaptured)
+        );
+
+        if (captureResult.captured || captureResult.alreadyCapturedOrSettled) {
+            try {
+                const recheckRes = await withTimeout(
+                    client.payments.getPayment(merchantId, effectivePayment.id),
+                    getGatewayTimeoutMs(),
+                    'getPaymentAfterCapture'
+                );
+                if (recheckRes?.isSuccess !== false && recheckRes?.body) {
+                    effectivePayment = recheckRes.body;
+                    rawStatus = effectivePayment.status || captureResult.status || rawStatus;
+                } else if (captureResult.status) {
+                    rawStatus = captureResult.status;
+                }
+            } catch (recheckErr) {
+                console.warn(`⚠️ [ANZ Worldline API] Post-capture re-check note for ${effectivePayment.id}:`, recheckErr.message);
+                if (captureResult.status) {
+                    rawStatus = captureResult.status;
+                }
+            }
+        }
+    }
+
+    return {
+        paymentObj: effectivePayment,
+        rawStatus,
+        captureResult,
+    };
+};
+
+const createGatewayUnavailableError = (message, code = 'GATEWAY_UNAVAILABLE') => {
+    const err = new Error(message);
+    err.code = code;
+    err.isGatewayUnavailable = true;
+    return err;
+};
+
+/**
  * Retrieve direct Payment status by ANZ Payment/Transaction ID via GetPayment API
  */
 export const getPaymentByIdFromGateway = async (transactionId, options = {}) => {
     if (!transactionId) {
-        throw new Error('Transaction ID is required to fetch payment details.');
+        throw createGatewayUnavailableError('Transaction ID is required to fetch payment details.', 'MISSING_TXN_ID');
     }
 
     const { isSimulation, merchantId } = getCredentials();
@@ -428,49 +484,45 @@ export const getPaymentByIdFromGateway = async (transactionId, options = {}) => 
 
     const client = getSdkClient();
     if (!client) {
-        throw new Error('ANZ Worldline Gateway client is not configured on backend.');
+        throw createGatewayUnavailableError('ANZ Worldline Gateway client is not configured on backend.');
     }
 
-    const response = await withTimeout(
-        client.payments.getPayment(merchantId, transactionId),
-        getGatewayTimeoutMs(),
-        'getPayment'
-    );
+    let response;
+    try {
+        response = await withTimeout(
+            client.payments.getPayment(merchantId, transactionId),
+            getGatewayTimeoutMs(),
+            'getPayment'
+        );
+    } catch (err) {
+        throw createGatewayUnavailableError(err.message || 'Gateway API unreachable', err.code || 'GATEWAY_TIMEOUT');
+    }
 
     if (!response || response.isSuccess === false) {
-        throw new Error(extractGatewayErrorMessage(response, 'Failed to retrieve payment from ANZ Worldline'));
-    }
-
-    const paymentObj = response.body || response;
-    let rawStatus = paymentObj.status || paymentObj.statusOutput?.statusCategory || '';
-    let captureResult = null;
-
-    if (
-        paymentObj.id &&
-        String(paymentObj.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
-        paymentObj.statusOutput?.isAuthorized
-    ) {
-        captureResult = await captureAuthorizedPayment(
-            client,
-            merchantId,
-            paymentObj.id,
-            Boolean(options.alreadyCaptured)
+        throw createGatewayUnavailableError(
+            extractGatewayErrorMessage(response, 'Failed to retrieve payment from ANZ Worldline'),
+            'GATEWAY_ERROR_RESPONSE'
         );
-        if (captureResult.captured && captureResult.status) {
-            rawStatus = captureResult.status;
-        }
     }
 
-    const mappedStatus = mapWorldlineStatusToInternal(rawStatus, { createdPaymentOutput: { payment: paymentObj } }, {
-        captureSucceeded: Boolean(captureResult?.captured || options.alreadyCaptured),
-    });
+    const initialPaymentObj = response.body || response;
+    const { paymentObj, rawStatus: resolvedRawStatus, captureResult } = await resolvePaymentWithAutoCapture(
+        client,
+        merchantId,
+        initialPaymentObj,
+        options
+    );
+
+    const rawStatus = resolvedRawStatus || paymentObj.status || paymentObj.statusOutput?.statusCategory || '';
+    const mappedStatus = mapWorldlineStatusToInternal(rawStatus, { createdPaymentOutput: { payment: paymentObj } });
 
     return {
         status: mappedStatus,
         rawStatus,
         transactionId: paymentObj.id || transactionId,
         captureTriggered: Boolean(captureResult?.captured),
-        response,
+        captureError: captureResult?.error || '',
+        response: paymentObj !== initialPaymentObj ? { ...response, body: paymentObj } : response,
         isMock: false,
     };
 };
@@ -480,7 +532,7 @@ export const getPaymentByIdFromGateway = async (transactionId, options = {}) => 
  */
 export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}, options = {}) => {
     if (!hostedCheckoutId) {
-        throw new Error('Hosted Checkout ID is required to fetch status.');
+        throw createGatewayUnavailableError('Hosted Checkout ID is required to fetch status.', 'MISSING_CHECKOUT_ID');
     }
 
     const { isSimulation, merchantId } = getCredentials();
@@ -513,7 +565,7 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
     }
 
     if (!client) {
-        throw new Error('ANZ Worldline Gateway client is not configured on backend.');
+        throw createGatewayUnavailableError('ANZ Worldline Gateway client is not configured on backend.');
     }
 
     try {
@@ -530,14 +582,17 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
                 console.warn(`⚠️ [ANZ Worldline API] GetHostedCheckout failed for ${hostedCheckoutId}; falling back to GetPayment(${options.existingTransactionId}).`);
                 return await getPaymentByIdFromGateway(options.existingTransactionId, options);
             }
-            throw new Error(extractGatewayErrorMessage(response, 'ANZ Worldline GetHostedCheckout returned an error'));
+            throw createGatewayUnavailableError(
+                extractGatewayErrorMessage(response, 'ANZ Worldline GetHostedCheckout returned an error'),
+                'GATEWAY_ERROR_RESPONSE'
+            );
         }
 
         const body = response?.body || response;
         const createdPayment = body.createdPaymentOutput?.payment;
         const transactionId = createdPayment?.id || body.paymentId || options.existingTransactionId || '';
 
-        // If hosted checkout shows PAYMENT_CREATED without embedded payment details, check GetPayment directly if we have an ID
+        // If hosted checkout has no embedded payment details yet, check GetPayment directly if we have a transactionId
         if (!createdPayment && options.existingTransactionId) {
             try {
                 return await getPaymentByIdFromGateway(options.existingTransactionId, options);
@@ -546,29 +601,28 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
             }
         }
 
-        let rawStatus = createdPayment?.status || body.createdPaymentOutput?.paymentStatusCategory || body.status || '';
-        let captureResult = null;
+        const { paymentObj: effectivePayment, rawStatus: capturedRawStatus, captureResult } = createdPayment
+            ? await resolvePaymentWithAutoCapture(client, merchantId, createdPayment, options)
+            : { paymentObj: null, rawStatus: '', captureResult: null };
 
-        // Auto-capture safety check: if payment is authorized in PENDING_CAPTURE, trigger idempotent capture
-        if (
-            createdPayment?.id &&
-            String(createdPayment.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
-            createdPayment.statusOutput?.isAuthorized
-        ) {
-            captureResult = await captureAuthorizedPayment(
-                client,
-                merchantId,
-                createdPayment.id,
-                Boolean(options.alreadyCaptured)
-            );
-            if (captureResult.captured && captureResult.status) {
-                rawStatus = captureResult.status;
+        const rawStatus =
+            capturedRawStatus ||
+            effectivePayment?.status ||
+            body.createdPaymentOutput?.paymentStatusCategory ||
+            body.status ||
+            '';
+
+        const effectiveBody = effectivePayment && effectivePayment !== createdPayment
+            ? {
+                ...body,
+                createdPaymentOutput: {
+                    ...(body.createdPaymentOutput || {}),
+                    payment: effectivePayment,
+                },
             }
-        }
+            : body;
 
-        const mappedStatus = mapWorldlineStatusToInternal(rawStatus, body, {
-            captureSucceeded: Boolean(captureResult?.captured || options.alreadyCaptured),
-        });
+        const mappedStatus = mapWorldlineStatusToInternal(rawStatus, effectiveBody);
 
         return {
             status: mappedStatus,
@@ -576,19 +630,81 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
             transactionId,
             captureTriggered: Boolean(captureResult?.captured),
             captureError: captureResult?.error || '',
-            response,
+            response: effectiveBody !== body ? { ...response, body: effectiveBody } : response,
             isMock: false,
         };
     } catch (error) {
         console.error('❌ [ANZ Worldline API] GetHostedCheckout Error:', error?.message || error);
-        throw new Error(`Failed to retrieve ANZ Worldline transaction status: ${error?.message || 'Gateway API unreachable'}`);
+        throw createGatewayUnavailableError(
+            `Failed to retrieve ANZ Worldline transaction status: ${error?.message || 'Gateway API unreachable'}`,
+            error?.code || 'GATEWAY_UNAVAILABLE'
+        );
     }
 };
 
+const REFUND_REJECTED_TOKENS = [
+    'REFUND_REJECTED',
+    'REFUND_FAILED',
+    'REFUND_CANCELLED',
+    'PAYMENT.REFUND_REJECTED',
+    'REFUND.REJECTED',
+    'REFUND.FAILED',
+    'REFUND.CANCELLED',
+];
+const REFUNDED_TOKENS = ['REFUNDED', 'REFUND_REQUESTED', 'REFUNDED_BY_MERCHANT'];
+const CANCELLED_TOKENS = ['CANCELLED', 'CANCELLED_BY_CONSUMER', 'CANCELLED_BY_MERCHANT', 'REVERSED'];
+const FAILED_TOKENS = [
+    'REJECTED',
+    'REJECTED_CAPTURE',
+    'CLIENT_NOT_ELIGIBLE_FOR_SELECTED_PAYMENT_PRODUCT',
+    'FAILED',
+    'CHARGEBACKED',
+    'UNSUCCESSFUL',
+    'EXPIRED_NO_SESSION',
+    'NO_CHECKOUT_SESSION',
+];
+const PENDING_TOKENS = [
+    'CREATED',
+    'REDIRECTED',
+    'PENDING_PAYMENT',
+    'PENDING_COMPLETION',
+    'AUTHORIZATION_REQUESTED',
+    'CAPTURE_REQUESTED',
+    'PENDING_CAPTURE',
+    'IN_PROGRESS',
+    'PAYMENT_CREATED',
+    'PENDING_APPROVAL',
+    'PENDING_FRAUD_APPROVAL',
+    'WAITING_FOR_PAYMENT',
+    'PENDING_MERCHANT',
+    'PENDING_CONNECT_OR_3RD_PARTY',
+    'REQUIRES_APPROVAL',
+    'STATUS_UNKNOWN',
+];
+const SUCCESS_TOKENS = ['PAID', 'CAPTURED', 'COMPLETED', 'PAYMENT_CREATED_SUCCESS', '9', '91', '900'];
+
+export const KNOWN_WORLDLINE_STATUSES = new Set([
+    ...REFUND_REJECTED_TOKENS,
+    ...REFUNDED_TOKENS,
+    ...CANCELLED_TOKENS,
+    ...FAILED_TOKENS,
+    ...PENDING_TOKENS,
+    ...SUCCESS_TOKENS,
+]);
+
+export const isKnownWorldlineStatus = (rawStatus) => {
+    const normalized = String(rawStatus || '').trim().toUpperCase();
+    if (!normalized) return false;
+    if (KNOWN_WORLDLINE_STATUSES.has(normalized)) return true;
+    const suffix = normalized.includes('.') ? normalized.split('.').pop() : '';
+    return Boolean(suffix && KNOWN_WORLDLINE_STATUSES.has(suffix));
+};
+
 /**
- * Map ANZ Worldline status strings to internal system payment status
+ * Central mapping of ANZ Worldline status strings to internal payment statuses.
+ * Explicit intermediate/terminal payment statuses take precedence over coarse category hints.
  */
-export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}, options = {}) => {
+export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
     const checkoutStatus = String(responseObj?.status || '').toUpperCase();
     const category = String(
         responseObj?.createdPaymentOutput?.paymentStatusCategory ||
@@ -599,6 +715,7 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}, option
     const createdPayment =
         responseObj?.createdPaymentOutput?.payment ||
         responseObj?.payment ||
+        responseObj?.refund ||
         (responseObj?.statusOutput ? responseObj : null);
 
     const pStatus = String(createdPayment?.status || '').toUpperCase();
@@ -610,86 +727,106 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}, option
     const statusCode = createdPayment?.statusOutput?.statusCode ?? responseObj?.statusOutput?.statusCode;
     const statusUpper = String(rawStatus || '').toUpperCase();
 
-    // 1. Refunded states
+    const refundObj = responseObj?.refund || null;
+    const refundStatus = String(refundObj?.status || '').toUpperCase();
+    const refundStatusCategory = String(refundObj?.statusOutput?.statusCategory || '').toUpperCase();
+    const hasRefundContext = Boolean(refundObj) || statusUpper.includes('REFUND') || pStatus.includes('REFUND');
+
+    // 0. Rejected / failed / cancelled refund events must NOT map to REFUNDED, SUCCESS, or ordinary FAILED
     if (
-        ['REFUNDED', 'REFUND_REQUESTED', 'REFUNDED_BY_MERCHANT'].includes(pStatus) ||
-        ['REFUNDED', 'REFUND_REQUESTED', 'REFUNDED_BY_MERCHANT'].includes(statusUpper) ||
+        hasRefundContext && (
+            REFUND_REJECTED_TOKENS.includes(statusUpper) ||
+            REFUND_REJECTED_TOKENS.includes(refundStatus) ||
+            REFUND_REJECTED_TOKENS.includes(pStatus) ||
+            FAILED_TOKENS.includes(refundStatus) ||
+            CANCELLED_TOKENS.includes(refundStatus) ||
+            FAILED_TOKENS.includes(refundStatusCategory) ||
+            CANCELLED_TOKENS.includes(refundStatusCategory) ||
+            statusUpper.includes('REJECT') ||
+            statusUpper.includes('FAIL') ||
+            statusUpper.includes('CANCEL') ||
+            statusUpper.includes('REVERS') ||
+            statusUpper.includes('CHARGEBACK') ||
+            refundStatus.includes('REJECT') ||
+            refundStatus.includes('FAIL') ||
+            refundStatus.includes('CANCEL') ||
+            (Boolean(refundObj) && (FAILED_TOKENS.includes(pStatus) || CANCELLED_TOKENS.includes(pStatus)))
+        )
+    ) {
+        return 'REFUND_REJECTED';
+    }
+
+    // 1. Refunded states (only positive refund confirmation / request events reach here)
+    if (
+        REFUNDED_TOKENS.includes(pStatus) ||
+        REFUNDED_TOKENS.includes(refundStatus) ||
+        REFUNDED_TOKENS.includes(statusUpper) ||
+        statusUpper.endsWith('.REFUNDED') ||
+        statusUpper.endsWith('.REFUND_REQUESTED') ||
+        statusUpper.endsWith('.REFUNDED_BY_MERCHANT') ||
+        refundStatus.includes('REFUND') ||
         statusUpper.includes('REFUND')
     ) {
         return 'REFUNDED';
     }
 
-    // 2. Cancelled states
-    const cancelledTokens = [
-        'CANCELLED',
-        'CANCELLED_BY_CONSUMER',
-        'CANCELLED_BY_MERCHANT',
-        'CLIENT_NOT_ELIGIBLE_FOR_SELECTED_PAYMENT_PRODUCT',
-    ];
+    // 2. Cancelled / Reversed states
     if (
-        cancelledTokens.includes(pStatus) ||
-        cancelledTokens.includes(statusUpper) ||
-        cancelledTokens.includes(checkoutStatus) ||
-        cancelledTokens.includes(category) ||
-        statusUpper.includes('CANCELLED')
+        CANCELLED_TOKENS.includes(pStatus) ||
+        CANCELLED_TOKENS.includes(statusUpper) ||
+        CANCELLED_TOKENS.includes(checkoutStatus) ||
+        CANCELLED_TOKENS.includes(category) ||
+        statusUpper.includes('CANCELLED') ||
+        statusUpper.endsWith('.REVERSED')
     ) {
         return 'CANCELLED';
     }
 
-    // 3. Failed / Rejected / Reversed states
-    const failedTokens = ['REJECTED', 'REJECTED_CAPTURE', 'FAILED', 'REVERSED', 'CHARGEBACKED', 'UNSUCCESSFUL'];
+    // 3. Failed / Rejected / Ineligible states
     if (
-        failedTokens.includes(pStatus) ||
-        failedTokens.includes(statusUpper) ||
-        failedTokens.includes(category) ||
-        failedTokens.includes(statusCategory) ||
+        FAILED_TOKENS.includes(pStatus) ||
+        FAILED_TOKENS.includes(statusUpper) ||
+        FAILED_TOKENS.includes(checkoutStatus) ||
+        FAILED_TOKENS.includes(category) ||
+        FAILED_TOKENS.includes(statusCategory) ||
         statusUpper.includes('REJECTED') ||
-        statusUpper.includes('FAILED')
+        statusUpper.includes('FAILED') ||
+        statusUpper.endsWith('.CHARGEBACKED')
     ) {
         return 'FAILED';
     }
 
-    // 4. Confirmed / Captured / Paid states
-    const successTokens = ['PAID', 'CAPTURED', 'CAPTURE_REQUESTED', 'COMPLETED', 'PAYMENT_CREATED_SUCCESS', '9', '91', '900'];
+    // 4. Explicit Pending / Intermediate / Awaiting-Capture states (must keep polling)
     if (
-        category === 'SUCCESSFUL' ||
-        statusCategory === 'COMPLETED' ||
-        successTokens.includes(pStatus) ||
-        successTokens.includes(statusUpper) ||
-        statusCode === 9 ||
-        statusCode === 91 ||
+        PENDING_TOKENS.includes(pStatus) ||
+        PENDING_TOKENS.includes(statusUpper) ||
+        statusUpper.endsWith('.PENDING_CAPTURE') ||
+        statusUpper.endsWith('.AUTHORIZATION_REQUESTED') ||
+        statusUpper.endsWith('.CAPTURE_REQUESTED') ||
+        statusUpper.endsWith('.CREATED') ||
+        statusUpper.endsWith('.REDIRECTED')
+    ) {
+        return 'PENDING';
+    }
+
+    // 5. Confirmed settled / paid states
+    if (
+        SUCCESS_TOKENS.includes(pStatus) ||
+        SUCCESS_TOKENS.includes(statusUpper) ||
         statusUpper.endsWith('.PAID') ||
         statusUpper.endsWith('.CAPTURED') ||
-        statusUpper.endsWith('.CAPTURE_REQUESTED')
+        (!pStatus && (category === 'SUCCESSFUL' || statusCategory === 'COMPLETED' || statusCode === 9 || statusCode === 91))
     ) {
         return 'SUCCESS';
     }
 
-    // 5. Authorized awaiting capture (PENDING_CAPTURE)
-    if (pStatus === 'PENDING_CAPTURE' || statusUpper === 'PENDING_CAPTURE' || statusUpper.endsWith('.PENDING_CAPTURE')) {
-        if (options.captureSucceeded) {
-            return 'SUCCESS';
-        }
-        return 'PENDING';
+    const unmappedCandidate = pStatus || statusUpper || checkoutStatus;
+    if (unmappedCandidate) {
+        console.warn(`[ANZ] Unmapped status: ${unmappedCandidate}`);
     }
 
-    // 6. Explicitly pending / in-progress states
-    const pendingTokens = [
-        'IN_PROGRESS',
-        'PAYMENT_CREATED',
-        'PENDING_PAYMENT',
-        'WAITING_FOR_PAYMENT',
-        'REDIRECTED',
-        'AUTHORIZATION_REQUESTED',
-        'PENDING_APPROVAL',
-        'PENDING_COMPLETION',
-        'PENDING_FRAUD_APPROVAL',
-        'PENDING_MERCHANT',
-        'PENDING_CONNECT_OR_3RD_PARTY',
-        'REQUIRES_APPROVAL',
-        'STATUS_UNKNOWN',
-    ];
-    if (pendingTokens.includes(pStatus) || pendingTokens.includes(statusUpper) || pendingTokens.includes(statusCategory)) {
+    // 6. Checkout-level pending fallback
+    if (PENDING_TOKENS.includes(checkoutStatus) || PENDING_TOKENS.includes(statusCategory)) {
         return 'PENDING';
     }
 

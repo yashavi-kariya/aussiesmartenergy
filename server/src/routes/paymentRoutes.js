@@ -5,8 +5,10 @@ import {
     handleWebhook,
     getAdminPayments,
     syncPaymentStatus,
+    syncAllPendingPayments,
 } from '../controllers/paymentController.js';
 import { protectAdmin } from '../middleware/auth.js';
+import { requireDatabaseReady } from '../config/db.js';
 
 const router = express.Router();
 
@@ -62,6 +64,9 @@ const statusCheckLimiter = createRateLimiter({
     message: 'Too many payment status requests. Please wait briefly and try again.',
 });
 
+// Guard all payment endpoints until MongoDB is ready
+router.use(requireDatabaseReady);
+
 // Public Payment Routes
 router.post('/create', createPaymentLimiter, createPayment);
 router.get('/:paymentId/status', statusCheckLimiter, getPaymentStatus);
@@ -69,6 +74,7 @@ router.post('/webhook', handleWebhook);
 
 // Protected Admin Payment Management Routes
 router.get('/admin/all', protectAdmin, getAdminPayments);
+router.post('/admin/sync-pending', protectAdmin, syncAllPendingPayments);
 router.post('/:paymentId/sync', protectAdmin, syncPaymentStatus);
 
 export default router;

@@ -17,6 +17,7 @@ seed_data_no_ids.json
 database_exports/
 seeds/
 server/exports/
+server/reports/
 server/uploads/
 seedTargetDatabase.js
 PAYMENT_INTEGRATION.md

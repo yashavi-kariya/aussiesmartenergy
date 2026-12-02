@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import connectDB from './config/db.js';
+import connectDB, { requireDatabaseReady } from './config/db.js';
 import enquiryRoutes from './routes/enquiryRoutes.js';
 import projectRoutes from './routes/projectRoutes.js';
 import reviewRoutes from './routes/reviewRoutes.js';
@@ -19,6 +19,7 @@ import { getDynamicSitemap, getDynamicRobots } from './controllers/seoController
 import { resolveSeoForPath, injectSeoIntoHtml } from './utils/seoPrerender.js';
 import errorHandler, { notFound } from './middleware/errorHandler.js';
 import { startGoogleReviewsBackgroundSync } from './services/googleReviewSyncService.js';
+import { startPaymentReconciliationJob } from './services/paymentReconciliationService.js';
 import fs from 'fs';
 import path from 'path';
 import { getUploadsDir } from './config/cloudinary.js';
@@ -88,6 +89,7 @@ app.get('/google:hash.html', (req, res) => {
 
 // Mount lightweight health endpoints before application routes and error handlers.
 app.use('/health', healthRoutes);
+app.use('/api/health', healthRoutes);
 app.use('/api/seo', seoRoutes);
 app.use('/api/enquiries', enquiryRoutes);
 app.use('/api/projects', projectRoutes);
@@ -97,7 +99,7 @@ app.use('/api/banners', bannerRoutes);
 app.use('/api/headline', headlineRoutes);
 app.use('/api/headlines', headlineRoutes);
 app.use('/api/admin', adminRoutes);
-app.use('/api/payments', paymentRoutes);
+app.use('/api/payments', requireDatabaseReady, paymentRoutes);
 
 app.use('/login/admin', (req, res) => {
     res.json({ success: true, message: 'Use the admin login endpoint at /api/admin/login' });
@@ -187,8 +189,15 @@ app.listen(PORT, () => {
     verifyAnzWorldlineConfig();
 });
 
-// Connect to MongoDB after the server starts; readiness reports unavailable until connected.
-connectDB().then(() => {
-    startGoogleReviewsBackgroundSync();
+// Connect to MongoDB after HTTP starts; background jobs start only once DB is ready.
+let backgroundJobsStarted = false;
+connectDB({
+    autoRetry: true,
+    onConnected: () => {
+        if (backgroundJobsStarted) return;
+        backgroundJobsStarted = true;
+        startGoogleReviewsBackgroundSync();
+        startPaymentReconciliationJob();
+    },
 });
 

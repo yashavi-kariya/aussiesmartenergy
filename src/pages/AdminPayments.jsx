@@ -35,7 +35,33 @@ const AdminPayments = () => {
 
   const [selectedPayment, setSelectedPayment] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [bulkSyncNotice, setBulkSyncNotice] = useState(null);
   const [syncFeedback, setSyncFeedback] = useState(null);
+
+  const isStalePending = (payment) => {
+    if (!payment || payment.status !== 'PENDING' || !payment.createdAt) return false;
+    return Date.now() - new Date(payment.createdAt).getTime() > 15 * 60 * 1000;
+  };
+
+  const handleSyncAllPending = async () => {
+    setSyncingAll(true);
+    setBulkSyncNotice(null);
+    try {
+      const res = await api.post('/payments/admin/sync-pending', {}, { timeout: 60000 });
+      if (res.data?.success) {
+        setBulkSyncNotice({ type: 'success', text: res.data.message || 'Pending payments synchronized.' });
+        fetchPayments();
+      }
+    } catch (err) {
+      setBulkSyncNotice({
+        type: 'error',
+        text: err.response?.data?.message || 'Failed to run pending payment sync.',
+      });
+    } finally {
+      setSyncingAll(false);
+    }
+  };
 
   const handleSyncPayment = async (payment) => {
     if (!payment) return;
@@ -229,6 +255,18 @@ const AdminPayments = () => {
               </select>
             </div>
 
+            {/* Sync All Pending */}
+            <button
+              onClick={handleSyncAllPending}
+              disabled={syncingAll || loading}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white transition-all disabled:opacity-50 shrink-0 cursor-pointer"
+              style={{ background: 'linear-gradient(135deg, #003b73 0%, #006ab7 100%)', border: '1px solid rgba(96,165,250,0.35)' }}
+              title="Reconcile all PENDING payments with ANZ Worldline"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+              <span>{syncingAll ? 'Syncing Pending...' : 'Sync all pending'}</span>
+            </button>
+
             {/* Refresh */}
             <button
               onClick={fetchPayments}
@@ -241,6 +279,22 @@ const AdminPayments = () => {
             </button>
           </div>
         </div>
+
+        {bulkSyncNotice && (
+          <div
+            className="px-4 py-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-between gap-3"
+            style={
+              bulkSyncNotice.type === 'success'
+                ? { background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(52,211,153,0.35)', color: '#6ee7b7' }
+                : { background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(248,113,113,0.35)', color: '#fca5a5' }
+            }
+          >
+            <span>{bulkSyncNotice.text}</span>
+            <button onClick={() => setBulkSyncNotice(null)} className="opacity-70 hover:opacity-100">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* Table */}
         <div
@@ -274,28 +328,35 @@ const AdminPayments = () => {
                   key={payment._id}
                   className="p-4 sm:p-5 rounded-xl flex flex-col justify-between transition-all"
                   style={{
-                    background: 'rgba(255, 255, 255, 0.03)',
-                    border: '1px solid rgba(255, 255, 255, 0.08)',
+                    background: isStalePending(payment) ? 'rgba(245, 158, 11, 0.08)' : 'rgba(255, 255, 255, 0.03)',
+                    border: isStalePending(payment) ? '1px solid rgba(251, 191, 36, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
                     boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
                   }}
                 >
                   <div>
                     {/* Top Header: Status & Amount */}
                     <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/5 mb-3">
-                      <span
-                        className="inline-flex px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wider"
-                        style={
-                          payment.status === 'SUCCESS'
-                            ? { background: 'rgba(52,211,153,0.15)', color: '#34d399', border: '1px solid rgba(52,211,153,0.3)' }
-                            : payment.status === 'PENDING'
-                              ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
-                              : payment.status === 'CANCELLED'
-                                ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
-                                : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
-                        }
-                      >
-                        {payment.status}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="inline-flex px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wider"
+                          style={
+                            payment.status === 'SUCCESS'
+                              ? { background: 'rgba(52,211,153,0.15)', color: '#34d399', border: '1px solid rgba(52,211,153,0.3)' }
+                              : payment.status === 'PENDING'
+                                ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
+                                : payment.status === 'CANCELLED'
+                                  ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
+                                  : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
+                          }
+                        >
+                          {payment.status}
+                        </span>
+                        {isStalePending(payment) && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                            &gt;15m
+                          </span>
+                        )}
+                      </div>
                       <span className="text-base sm:text-lg font-black text-emerald-400">
                         ${payment.amount?.toLocaleString('en-AU')} {payment.currency}
                       </span>
@@ -340,6 +401,21 @@ const AdminPayments = () => {
                           {payment.packageDetails?.title || 'Solar Package'}
                         </span>
                       </div>
+
+                      {/* Gateway Sync Diagnostics */}
+                      {(payment.gatewayStatus || payment.lastVerifiedAt || payment.lastGatewayError) && (
+                        <div className="pt-1 space-y-0.5 text-[11px] text-white/55">
+                          {payment.gatewayStatus && (
+                            <div>ANZ Status: <span className="font-mono text-white/80">{payment.gatewayStatus}</span></div>
+                          )}
+                          {payment.lastVerifiedAt && (
+                            <div>Verified: {formatDate(payment.lastVerifiedAt)}</div>
+                          )}
+                          {payment.lastGatewayError && (
+                            <div className="text-rose-300 break-words">Error: {payment.lastGatewayError}</div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Date */}
                       <div className="flex items-center gap-1.5 text-white/40 text-[11px] pt-1">
@@ -404,24 +480,46 @@ const AdminPayments = () => {
                     className="transition-colors text-sm"
                     style={{
                       borderBottom: '1px solid rgba(255,255,255,0.04)',
-                      background: idx % 2 === 0 ? 'rgba(255,255,255,0.01)' : 'transparent',
+                      background: isStalePending(payment)
+                        ? 'rgba(245, 158, 11, 0.08)'
+                        : idx % 2 === 0
+                          ? 'rgba(255,255,255,0.01)'
+                          : 'transparent',
                     }}
                   >
                     <td className="px-5 py-3.5 whitespace-nowrap">
-                      <span
-                        className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider"
-                        style={
-                          payment.status === 'SUCCESS'
-                            ? { background: 'rgba(52,211,153,0.15)', color: '#34d399', border: '1px solid rgba(52,211,153,0.3)' }
-                            : payment.status === 'PENDING'
-                              ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
-                              : payment.status === 'CANCELLED'
-                                ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
-                                : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
-                        }
-                      >
-                        {payment.status}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider"
+                          style={
+                            payment.status === 'SUCCESS'
+                              ? { background: 'rgba(52,211,153,0.15)', color: '#34d399', border: '1px solid rgba(52,211,153,0.3)' }
+                              : payment.status === 'PENDING'
+                                ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
+                                : payment.status === 'CANCELLED'
+                                  ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
+                                  : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
+                          }
+                        >
+                          {payment.status}
+                        </span>
+                        {isStalePending(payment) && (
+                          <span
+                            className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40"
+                            title="PENDING for more than 15 minutes"
+                          >
+                            &gt;15m
+                          </span>
+                        )}
+                      </div>
+                      {payment.gatewayStatus && (
+                        <span className="block text-[10px] font-mono text-white/45 mt-1">{payment.gatewayStatus}</span>
+                      )}
+                      {payment.lastGatewayError && (
+                        <span className="block text-[10px] text-rose-300 mt-0.5 max-w-[180px] truncate" title={payment.lastGatewayError}>
+                          {payment.lastGatewayError}
+                        </span>
+                      )}
                     </td>
                     <td className="px-5 py-3.5 whitespace-nowrap font-mono font-bold text-white text-xs">
                       {payment.orderId}
@@ -437,7 +535,12 @@ const AdminPayments = () => {
                       ${payment.amount?.toLocaleString('en-AU')} {payment.currency}
                     </td>
                     <td className="px-5 py-3.5 whitespace-nowrap text-xs text-white/40">
-                      {formatDate(payment.createdAt)}
+                      <span>{formatDate(payment.createdAt)}</span>
+                      {payment.lastVerifiedAt && (
+                        <span className="block text-[10px] text-white/30 mt-0.5">
+                          Sync: {formatDate(payment.lastVerifiedAt)}
+                        </span>
+                      )}
                     </td>
                     <td className="px-5 py-3.5 whitespace-nowrap text-right">
                       <button
@@ -547,6 +650,12 @@ const AdminPayments = () => {
                   <p><strong>Project / Ref No:</strong> <span className="font-mono text-xs bg-blue-50 text-[#003b73] px-2 py-0.5 rounded font-bold break-all">{selectedPayment.projectNumber || selectedPayment.orderId}</span></p>
                   <p><strong>Hosted Checkout ID:</strong> <span className="font-mono text-[11px] sm:text-xs bg-slate-100 p-1 rounded break-all inline-block max-w-full">{selectedPayment.hostedCheckoutId || 'N/A'}</span></p>
                   <p><strong>Transaction ID:</strong> <span className="font-mono text-[11px] sm:text-xs bg-slate-100 p-1 rounded break-all inline-block max-w-full">{selectedPayment.transactionId || 'N/A'}</span></p>
+                  <p><strong>ANZ Gateway Status:</strong> <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">{selectedPayment.gatewayStatus || 'N/A'}</span></p>
+                  <p><strong>Last Verified At:</strong> {formatDate(selectedPayment.lastVerifiedAt)}</p>
+                  <p><strong>Confirmation Email Sent:</strong> {selectedPayment.confirmationEmailSent ? 'Yes' : 'No'}</p>
+                  {selectedPayment.lastGatewayError && (
+                    <p className="text-rose-600"><strong>Last Gateway Error:</strong> {selectedPayment.lastGatewayError}</p>
+                  )}
                   <p><strong>Created At:</strong> {formatDate(selectedPayment.createdAt)}</p>
                 </div>
 

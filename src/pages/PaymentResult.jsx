@@ -8,8 +8,14 @@ import {
 import api from '../utils/api';
 import SEO from '../components/SEO';
 
-const MAX_AUTO_POLLS = 5;
-const AUTO_POLL_INTERVAL_MS = 3000;
+// Poll every 3s for first 30s (10 polls), then every 10s for ~90s (9 polls) => ~2 minutes total
+const FAST_POLL_COUNT = 10;
+const FAST_POLL_INTERVAL_MS = 3000;
+const SLOW_POLL_INTERVAL_MS = 10000;
+const MAX_AUTO_POLLS = 19;
+// Retry initial load up to 3 times (every 3s) for Render cold-start 503 / transient network errors
+const MAX_INITIAL_RETRIES = 3;
+const INITIAL_RETRY_DELAY_MS = 3000;
 
 const PaymentResult = () => {
   const [searchParams] = useSearchParams();
@@ -23,18 +29,29 @@ const PaymentResult = () => {
   const [checking, setChecking] = useState(false);
   const [payment, setPayment] = useState(null);
   const [error, setError] = useState('');
+  const [verificationUnavailable, setVerificationUnavailable] = useState(false);
   const [copied, setCopied] = useState(false);
   const [pollCount, setPollCount] = useState(0);
 
   const isMountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const paymentRef = useRef(null);
+  const initialRetryCountRef = useRef(0);
+  const initialRetryTimerRef = useRef(null);
 
   const idToUse = paymentId || hostedCheckoutId;
+
+  useEffect(() => {
+    paymentRef.current = payment;
+  }, [payment]);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (initialRetryTimerRef.current) {
+        clearTimeout(initialRetryTimerRef.current);
+      }
     };
   }, []);
 
@@ -60,6 +77,7 @@ const PaymentResult = () => {
       setError('');
     }
 
+    let schedulingRetry = false;
     try {
       const response = await api.get(`/payments/${encodeURIComponent(idToUse)}/status`, {
         params: { hostedCheckoutId, status: queryStatus },
@@ -69,49 +87,81 @@ const PaymentResult = () => {
       if (!isMountedRef.current) return;
 
       if (response.data && response.data.success && response.data.data) {
-        setPayment(response.data.data);
+        initialRetryCountRef.current = 0;
+        const fetched = response.data.data;
+        setPayment(fetched);
+        setVerificationUnavailable(fetched.verificationState === 'unavailable');
       } else {
         setError(response.data?.message || 'Could not verify transaction status.');
       }
     } catch (err) {
       console.error('Payment status verification error:', err);
       if (!isMountedRef.current) return;
-      // Keep existing payment summary visible if we already fetched it once
-      setError(
-        err.code === 'ECONNABORTED'
-          ? 'Verification timed out while contacting the payment server. Please check status again.'
-          : err.response?.data?.message || 'Unable to verify payment status right now. Please try again.'
-      );
+
+      const isTransient =
+        err.code === 'ECONNABORTED' ||
+        !err.response ||
+        err.response.status >= 500;
+
+      // Preserve existing payment state on transient/unavailable errors instead of turning into an error screen
+      if (paymentRef.current && isTransient) {
+        setVerificationUnavailable(true);
+      } else if (!paymentRef.current && isTransient && initialRetryCountRef.current < MAX_INITIAL_RETRIES) {
+        initialRetryCountRef.current += 1;
+        schedulingRetry = true;
+        initialRetryTimerRef.current = setTimeout(() => {
+          verifyPayment({ background: false });
+        }, INITIAL_RETRY_DELAY_MS);
+      } else {
+        setError(
+          err.code === 'ECONNABORTED'
+            ? 'Verification timed out while contacting the payment server. Please check status again.'
+            : err.response?.data?.message || 'Unable to verify payment status right now. Please try again.'
+        );
+      }
     } finally {
       inFlightRef.current = false;
       if (isMountedRef.current) {
-        setLoading(false);
+        if (!schedulingRetry) {
+          setLoading(false);
+        }
         setChecking(false);
       }
     }
   }, [idToUse, hostedCheckoutId, queryStatus]);
 
-  // Initial verification on mount / query change
+  // Initial verification on mount / query change (no reliance on cookies or localStorage)
   useEffect(() => {
+    if (initialRetryTimerRef.current) {
+      clearTimeout(initialRetryTimerRef.current);
+    }
+    initialRetryCountRef.current = 0;
     setPollCount(0);
+    setVerificationUnavailable(false);
     verifyPayment({ background: false });
   }, [verifyPayment]);
 
-  // Bounded automatic background re-check when payment is PENDING (never infinite)
+  // 2-minute bounded automatic polling while PENDING: 3s x 10 (30s) then 10s x 9 (90s)
   useEffect(() => {
     if (!payment || payment.status !== 'PENDING') return;
     if (pollCount >= MAX_AUTO_POLLS) return;
 
+    const delayMs = pollCount < FAST_POLL_COUNT ? FAST_POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS;
     const timer = setTimeout(() => {
       setPollCount((c) => c + 1);
       verifyPayment({ background: true });
-    }, AUTO_POLL_INTERVAL_MS);
+    }, delayMs);
 
     return () => clearTimeout(timer);
   }, [payment, pollCount, verifyPayment]);
 
   const handleManualRefresh = () => {
+    if (initialRetryTimerRef.current) {
+      clearTimeout(initialRetryTimerRef.current);
+    }
+    initialRetryCountRef.current = 0;
     setPollCount(0);
+    setVerificationUnavailable(false);
     verifyPayment({ background: Boolean(payment) });
   };
 
@@ -146,6 +196,8 @@ const PaymentResult = () => {
     return `$${Number(val).toLocaleString('en-AU', { minimumFractionDigits: 2 })} ${curr}`;
   };
 
+  const pollingExhausted = pollCount >= MAX_AUTO_POLLS;
+
   return (
     <main className="min-h-screen bg-slate-50/50 pt-36 sm:pt-40 lg:pt-44 pb-20 flex items-center justify-center px-4">
       <SEO
@@ -171,14 +223,14 @@ const PaymentResult = () => {
           </div>
         )}
 
-        {/* Error State (when no payment object could be loaded) */}
+        {/* Error State (only when no payment object could be loaded) */}
         {!loading && error && !payment && (
           <div className="p-8 text-center space-y-6">
             <div className="w-16 h-16 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
               <XCircle className="w-10 h-10" />
             </div>
             <div>
-              <h2 className="text-2xl font-extrabold text-slate-800">Verification Delayed</h2>
+              <h2 className="text-2xl font-extrabold text-slate-800">Verification Temporarily Unavailable</h2>
               <p className="text-sm text-slate-500 mt-2">{error}</p>
             </div>
             <div className="flex flex-col sm:flex-row justify-center gap-3">
@@ -189,7 +241,7 @@ const PaymentResult = () => {
                   className="px-6 py-3 rounded-xl bg-[#003b73] hover:bg-[#002850] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-4 h-4 ${checking ? 'animate-spin' : ''}`} />
-                  <span>Check Payment Status</span>
+                  <span>Check Status Again</span>
                 </button>
               )}
               <Link
@@ -214,7 +266,7 @@ const PaymentResult = () => {
               </span>
               <h1 className="text-2xl sm:text-3xl font-black">Payment Successful!</h1>
               <p className="text-emerald-100 text-sm mt-1">
-                Thank you, {payment.customer?.firstName}! Your order has been placed and confirmed.
+                Thank you, {payment.customer?.firstName || 'Valued Customer'}! Your order has been placed and confirmed.
               </p>
             </div>
 
@@ -430,7 +482,7 @@ const PaymentResult = () => {
               </div>
               <h1 className="text-2xl font-black">Payment Pending Confirmation</h1>
               <p className="text-blue-100 text-sm mt-1">
-                Your payment reference {payment.orderId} is awaiting confirmation.
+                Order Reference: <span className="font-mono font-bold">{payment.orderId}</span>
               </p>
             </div>
 
@@ -440,6 +492,12 @@ const PaymentResult = () => {
                   <span className="text-slate-500 font-medium">Order ID</span>
                   <span className="font-mono font-bold text-slate-800 text-xs">{payment.orderId}</span>
                 </div>
+                {payment.projectNumber && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-medium">Project / Ref No.</span>
+                    <span className="font-mono font-bold text-slate-800 text-xs">{payment.projectNumber}</span>
+                  </div>
+                )}
                 {payment.transactionId && (
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500 font-medium">Transaction Ref</span>
@@ -458,15 +516,23 @@ const PaymentResult = () => {
                 </div>
               </div>
 
-              <div className="rounded-2xl bg-blue-50 border border-blue-200 p-4 text-xs text-blue-900 leading-relaxed text-center space-y-1">
-                <p>
-                  We are awaiting final confirmation from the ANZ Worldline Gateway. Please do not submit another payment while this transaction is pending.
-                </p>
-                {pollCount < MAX_AUTO_POLLS && (
-                  <p className="font-semibold text-[#006ab7]">
-                    {checking
-                      ? `Checking with ANZ Worldline... (${pollCount}/${MAX_AUTO_POLLS})`
-                      : `Automatically checking confirmation shortly... (${pollCount}/${MAX_AUTO_POLLS})`}
+              <div className="rounded-2xl bg-blue-50 border border-blue-200 p-4 text-xs text-blue-900 leading-relaxed text-center space-y-1.5">
+                {!pollingExhausted ? (
+                  <>
+                    <p className="font-semibold">
+                      We&apos;re confirming your payment with the bank. Please do NOT pay again. This can take a few minutes.
+                    </p>
+                    <p className="font-semibold text-[#006ab7]">
+                      {checking
+                        ? `Checking with ANZ Worldline... (${pollCount}/${MAX_AUTO_POLLS})`
+                        : verificationUnavailable
+                          ? `Bank verification temporarily delayed — retrying automatically... (${pollCount}/${MAX_AUTO_POLLS})`
+                          : `Automatically checking confirmation... (${pollCount}/${MAX_AUTO_POLLS})`}
+                    </p>
+                  </>
+                ) : (
+                  <p className="font-semibold">
+                    Your payment is being processed. If your bank has debited you, it will be confirmed automatically and you&apos;ll get an email. Contact us with reference <span className="font-mono">{payment.orderId}</span>.
                   </p>
                 )}
                 {error && <p className="text-rose-600 font-semibold mt-1">{error}</p>}
@@ -482,10 +548,10 @@ const PaymentResult = () => {
                   <span>{checking ? 'Checking Status...' : 'Check Status Again'}</span>
                 </button>
                 <Link
-                  to="/"
+                  to="/contact"
                   className="flex-1 py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm transition-all text-center"
                 >
-                  Back to Home
+                  Contact Support
                 </Link>
               </div>
             </div>

@@ -2,11 +2,29 @@ import Payment from '../models/Payment.js';
 import Enquiry from '../models/Enquiry.js';
 import {
     createHostedCheckoutSession,
-    getHostedCheckoutStatus,
-    getPaymentByIdFromGateway,
     mapWorldlineStatusToInternal,
     verifyAndParseWebhook,
 } from '../services/anzWorldlineService.js';
+import {
+    coalesceSync,
+    canTransitionStatus,
+    syncPaymentWithGateway,
+} from '../services/paymentSyncService.js';
+import { reconcilePendingPayments } from '../services/paymentReconciliationService.js';
+import {
+    notifyCustomerPaymentSuccess,
+    notifyAdminPaymentAlert,
+} from '../services/paymentNotificationService.js';
+
+export { canTransitionStatus, syncPaymentWithGateway };
+
+const pendingWebhookJobs = new Set();
+
+export const __flushPendingWebhooksForTests = async () => {
+    while (pendingWebhookJobs.size > 0) {
+        await Promise.all(Array.from(pendingWebhookJobs));
+    }
+};
 
 // Server-side Package Price Directory for Validation
 const PACKAGE_PRICES = {
@@ -19,109 +37,6 @@ const PACKAGE_PRICES = {
     'goodwe-24kwh': 2499,
     'goodwe-32kwh': 3499,
     'goodwe-40kwh': 4499,
-};
-
-// In-flight verification coalescing to prevent duplicate gateway calls and duplicate captures
-const inFlightSyncs = new Map();
-
-const coalesceSync = async (key, fn) => {
-    if (inFlightSyncs.has(key)) {
-        return inFlightSyncs.get(key);
-    }
-    const promise = (async () => {
-        try {
-            return await fn();
-        } finally {
-            inFlightSyncs.delete(key);
-        }
-    })();
-    inFlightSyncs.set(key, promise);
-    return promise;
-};
-
-/**
- * Enforce strict payment state precedence so confirmed payments are never downgraded
- * by stale responses or out-of-order webhooks.
- */
-export const canTransitionStatus = (currentStatus, nextStatus) => {
-    if (!nextStatus || currentStatus === nextStatus) return false;
-
-    if (currentStatus === 'REFUNDED') {
-        return false;
-    }
-    if (currentStatus === 'SUCCESS') {
-        return nextStatus === 'REFUNDED';
-    }
-    if (currentStatus === 'FAILED' || currentStatus === 'CANCELLED') {
-        return nextStatus === 'SUCCESS' || nextStatus === 'REFUNDED';
-    }
-    if (currentStatus === 'PENDING') {
-        return ['SUCCESS', 'FAILED', 'CANCELLED', 'REFUNDED'].includes(nextStatus);
-    }
-    return false;
-};
-
-/**
- * Synchronize a payment document with ANZ Worldline inside a coalesced critical section.
- */
-const syncPaymentWithGateway = async (payment, queryParams = {}, { allowReverifyTerminal = false } = {}) => {
-    const syncKey = String(payment._id);
-    return coalesceSync(syncKey, async () => {
-        // Reload fresh copy from DB to guard against concurrent updates
-        const freshPayment = await Payment.findById(payment._id);
-        if (!freshPayment) return { payment, verificationDelayed: false };
-
-        if (!allowReverifyTerminal && (freshPayment.status === 'SUCCESS' || freshPayment.status === 'REFUNDED')) {
-            return { payment: freshPayment, verificationDelayed: false };
-        }
-
-        const options = {
-            existingTransactionId: freshPayment.transactionId || '',
-            alreadyCaptured: Boolean(
-                freshPayment.capturedAt ||
-                freshPayment.captureRequested ||
-                freshPayment.status === 'SUCCESS'
-            ),
-        };
-
-        let statusResult;
-        if (freshPayment.hostedCheckoutId) {
-            statusResult = await getHostedCheckoutStatus(freshPayment.hostedCheckoutId, queryParams, options);
-        } else if (freshPayment.transactionId) {
-            statusResult = await getPaymentByIdFromGateway(freshPayment.transactionId, options);
-        } else {
-            return { payment: freshPayment, verificationDelayed: false };
-        }
-
-        if (statusResult.captureTriggered) {
-            freshPayment.captureRequested = true;
-            freshPayment.capturedAt = freshPayment.capturedAt || new Date();
-        }
-
-        if (canTransitionStatus(freshPayment.status, statusResult.status)) {
-            freshPayment.status = statusResult.status;
-        }
-
-        if (statusResult.transactionId && !freshPayment.transactionId) {
-            freshPayment.transactionId = statusResult.transactionId;
-        } else if (statusResult.transactionId && statusResult.status === 'SUCCESS') {
-            freshPayment.transactionId = statusResult.transactionId;
-        }
-
-        if (statusResult.rawStatus) {
-            freshPayment.gatewayStatus = String(statusResult.rawStatus);
-        }
-
-        if (statusResult.response) {
-            freshPayment.rawResponse = statusResult.response;
-        }
-
-        freshPayment.lastVerifiedAt = new Date();
-        freshPayment.lastGatewayError = statusResult.captureError || '';
-
-        await freshPayment.save();
-        return { payment: freshPayment, verificationDelayed: false };
-    });
 };
 
 const formatPaymentResponse = (payment, extra = {}) => ({
@@ -234,185 +149,258 @@ export const createPayment = async (req, res, next) => {
         const normalizedEmail = email.trim().toLowerCase();
         const normalizedProjectNumber = (projectNumber || '').trim();
 
-        // Idempotency / duplicate payment guard
-        if (idempotencyKey) {
-            const existingByKey = await Payment.findOne({ idempotencyKey });
-            if (existingByKey) {
-                if (existingByKey.status === 'SUCCESS') {
-                    return res.status(409).json({
-                        success: false,
-                        alreadyPaid: true,
-                        message: 'This payment has already been completed.',
-                        data: {
-                            paymentId: existingByKey._id,
-                            orderId: existingByKey.orderId,
-                            status: existingByKey.status,
-                        },
-                    });
-                }
-                if (existingByKey.status === 'PENDING' && existingByKey.redirectUrl) {
-                    return res.status(200).json({
-                        success: true,
-                        reusedSession: true,
-                        message: 'Existing checkout session reused.',
-                        data: {
-                            paymentId: existingByKey._id,
-                            orderId: existingByKey.orderId,
-                            hostedCheckoutId: existingByKey.hostedCheckoutId,
-                            redirectUrl: existingByKey.redirectUrl,
-                            amount: existingByKey.amount,
-                            currency: existingByKey.currency,
-                            isMock: Boolean(existingByKey.rawResponse?.isMock),
-                        },
-                    });
-                }
-                // Previous attempt with this key failed or was cancelled; clear key so retry can create a fresh session
-                existingByKey.idempotencyKey = undefined;
-                await existingByKey.save();
-            }
-        } else {
-            // Fallback guard against rapid accidental double-POSTs within 15 seconds
-            const recentCutoff = new Date(Date.now() - 15000);
-            const recentPending = await Payment.findOne({
-                'customer.email': normalizedEmail,
-                amountInCents,
-                projectNumber: normalizedProjectNumber,
-                status: 'PENDING',
-                redirectUrl: { $ne: '' },
-                createdAt: { $gte: recentCutoff },
-            }).sort({ createdAt: -1 });
+const buildExistingKeyOutcome = (existing) => {
+    if (!existing) return null;
 
-            if (recentPending) {
-                return res.status(200).json({
-                    success: true,
-                    reusedSession: true,
-                    message: 'Existing checkout session reused.',
-                    data: {
-                        paymentId: recentPending._id,
-                        orderId: recentPending.orderId,
-                        hostedCheckoutId: recentPending.hostedCheckoutId,
-                        redirectUrl: recentPending.redirectUrl,
-                        amount: recentPending.amount,
-                        currency: recentPending.currency,
-                        isMock: Boolean(recentPending.rawResponse?.isMock),
-                    },
-                });
-            }
-        }
-
-        const orderId = `ORD-ANZ-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-        // Step 1: Create PENDING payment record in database
-        const paymentData = {
-            orderId,
-            projectNumber: normalizedProjectNumber,
-            customer: {
-                firstName: firstName.trim(),
-                lastName: lastName.trim(),
-                email: normalizedEmail,
-                phone: phone.trim(),
-                address: (address || '').trim(),
-            },
-            amount: validatedAmount,
-            amountInCents,
-            currency: currency.toUpperCase(),
-            status: 'PENDING',
-            packageDetails: {
-                title: packageDetails.title || 'Solar / Battery Package',
-                packageId: packageDetails.packageId || 'custom',
-                formType: packageDetails.formType || 'general',
-                description: packageDetails.description || '',
+    if (existing.status === 'SUCCESS') {
+        return {
+            httpStatus: 409,
+            created: false,
+            body: {
+                success: false,
+                alreadyPaid: true,
+                message: 'This payment has already been completed.',
+                data: {
+                    paymentId: existing._id,
+                    orderId: existing.orderId,
+                    status: existing.status,
+                },
             },
         };
-        if (idempotencyKey) {
-            paymentData.idempotencyKey = idempotencyKey;
-        }
+    }
 
-        const payment = new Payment(paymentData);
-        await payment.save();
-
-        // Step 1b: Create matching Enquiry record for Admin Dashboard
-        try {
-            await Enquiry.create({
-                firstName: firstName.trim(),
-                lastName: lastName.trim(),
-                email: normalizedEmail,
-                phone: phone.trim(),
-                address: (address || '').trim(),
-                message: `Pay Online Payment: $${validatedAmount} AUD (Ref: ${normalizedProjectNumber || orderId})`,
-                formType: packageDetails.formType || 'finance-plan',
-                source: 'website',
-            });
-        } catch (eErr) {
-            console.warn('⚠️ Could not save matching enquiry record:', eErr.message);
-        }
-
-        // Step 2: Build Return URL for ANZ Hosted Checkout
-        const reqOrigin = req.get('origin') || req.get('referer');
-        let frontendUrl = (process.env.FRONTEND_URL || '').trim();
-        if (!frontendUrl && reqOrigin) {
-            try {
-                const parsed = new URL(reqOrigin);
-                frontendUrl = `${parsed.protocol}//${parsed.host}`;
-            } catch (_) {}
-        }
-
-        // Production safety guard: Normalize apex domain to www
-        if (frontendUrl.includes('aussiesmartenergy.com.au') && !frontendUrl.includes('www.aussiesmartenergy.com.au')) {
-            frontendUrl = frontendUrl.replace('://aussiesmartenergy.com.au', '://www.aussiesmartenergy.com.au');
-        }
-
-        if (!frontendUrl) {
-            frontendUrl = process.env.NODE_ENV === 'production'
-                ? 'https://www.aussiesmartenergy.com.au'
-                : 'http://localhost:5173';
-        }
-        frontendUrl = frontendUrl.replace(/\/$/, '');
-        const returnUrl = `${frontendUrl}/payment/result?paymentId=${payment._id}`;
-
-        // Step 3: Create Hosted Checkout Session via ANZ Worldline Service
-        let checkoutSession;
-        try {
-            checkoutSession = await createHostedCheckoutSession({
-                orderId: payment.orderId,
-                projectNumber: normalizedProjectNumber || payment.orderId,
-                amountInCents,
-                currency: payment.currency,
-                returnUrl,
-                customer: payment.customer,
-                packageDetails: payment.packageDetails,
-            });
-        } catch (sessionErr) {
-            // Prevent orphan PENDING records: mark FAILED immediately with error diagnostics if session init fails
-            payment.status = 'FAILED';
-            payment.lastGatewayError = sessionErr.message || 'Session creation failed';
-            payment.rawResponse = {
-                error: sessionErr.message || 'Session creation failed',
-                failedAt: new Date().toISOString(),
-            };
-            await payment.save();
-            throw sessionErr;
-        }
-
-        // Step 4: Update payment record with checkout details
-        payment.hostedCheckoutId = checkoutSession.hostedCheckoutId;
-        payment.redirectUrl = checkoutSession.redirectUrl;
-        payment.rawResponse = checkoutSession.raw || { isMock: checkoutSession.isMock };
-        await payment.save();
-
-        res.status(201).json({
-            success: true,
-            message: 'Hosted checkout session created successfully.',
-            data: {
-                paymentId: payment._id,
-                orderId: payment.orderId,
-                hostedCheckoutId: payment.hostedCheckoutId,
-                redirectUrl: payment.redirectUrl,
-                amount: payment.amount,
-                currency: payment.currency,
-                isMock: checkoutSession.isMock || false,
+    if (existing.status === 'PENDING' && existing.redirectUrl) {
+        return {
+            httpStatus: 200,
+            created: false,
+            body: {
+                success: true,
+                reusedSession: true,
+                message: 'Existing checkout session reused.',
+                data: {
+                    paymentId: existing._id,
+                    orderId: existing.orderId,
+                    hostedCheckoutId: existing.hostedCheckoutId,
+                    redirectUrl: existing.redirectUrl,
+                    amount: existing.amount,
+                    currency: existing.currency,
+                    isMock: Boolean(existing.rawResponse?.isMock),
+                },
             },
+        };
+    }
+
+    if (existing.status === 'PENDING') {
+        return {
+            httpStatus: 409,
+            created: false,
+            body: {
+                success: false,
+                inProgress: true,
+                message: 'Payment initialization is already in progress. Please wait a moment and try again.',
+                data: {
+                    paymentId: existing._id,
+                    orderId: existing.orderId,
+                    status: existing.status,
+                },
+            },
+        };
+    }
+
+    return null;
+};
+
+const resolveDuplicateKeyConflict = async (idempotencyKey) => {
+    if (!idempotencyKey) return null;
+
+    let existing = await Payment.findOne({ idempotencyKey });
+    if (existing && existing.status === 'PENDING' && !existing.redirectUrl) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        existing = await Payment.findOne({ idempotencyKey });
+    }
+
+    return buildExistingKeyOutcome(existing);
+};
+
+        // Idempotency / duplicate payment guard coalesced across concurrent identical requests
+        const lockKey = idempotencyKey
+            ? `create:idem:${idempotencyKey}`
+            : `create:anon:${normalizedEmail}:${amountInCents}:${normalizedProjectNumber}`;
+
+        let isLeader = false;
+        const outcome = await coalesceSync(lockKey, async () => {
+            isLeader = true;
+
+            if (idempotencyKey) {
+                const existingByKey = await Payment.findOne({ idempotencyKey });
+                if (existingByKey) {
+                    const existingOutcome = buildExistingKeyOutcome(existingByKey);
+                    if (existingOutcome) {
+                        return existingOutcome;
+                    }
+                    // Previous attempt with this key failed or was cancelled; clear key so retry can create a fresh session
+                    existingByKey.idempotencyKey = undefined;
+                    await existingByKey.save();
+                }
+            } else {
+                // Fallback guard against rapid accidental double-POSTs within 15 seconds
+                const recentCutoff = new Date(Date.now() - 15000);
+                const recentPending = await Payment.findOne({
+                    'customer.email': normalizedEmail,
+                    amountInCents,
+                    projectNumber: normalizedProjectNumber,
+                    status: 'PENDING',
+                    redirectUrl: { $ne: '' },
+                    createdAt: { $gte: recentCutoff },
+                }).sort({ createdAt: -1 });
+
+                if (recentPending) {
+                    return buildExistingKeyOutcome(recentPending);
+                }
+            }
+
+            const orderId = `ORD-ANZ-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+            // Step 1: Create PENDING payment record in database
+            const paymentData = {
+                orderId,
+                projectNumber: normalizedProjectNumber,
+                customer: {
+                    firstName: firstName.trim(),
+                    lastName: lastName.trim(),
+                    email: normalizedEmail,
+                    phone: phone.trim(),
+                    address: (address || '').trim(),
+                },
+                amount: validatedAmount,
+                amountInCents,
+                currency: normalizedCurrency,
+                status: 'PENDING',
+                packageDetails: {
+                    title: packageDetails.title || 'Solar / Battery Package',
+                    packageId: packageDetails.packageId || 'custom',
+                    formType: packageDetails.formType || 'general',
+                    description: packageDetails.description || '',
+                },
+            };
+            if (idempotencyKey) {
+                paymentData.idempotencyKey = idempotencyKey;
+            }
+
+            const payment = new Payment(paymentData);
+            try {
+                await payment.save();
+            } catch (saveErr) {
+                const isDupKey =
+                    saveErr?.code === 11000 ||
+                    saveErr?.code === 11001 ||
+                    String(saveErr?.message || '').includes('E11000');
+                if (isDupKey && idempotencyKey) {
+                    const conflictOutcome = await resolveDuplicateKeyConflict(idempotencyKey);
+                    if (conflictOutcome) {
+                        return conflictOutcome;
+                    }
+                }
+                throw saveErr;
+            }
+
+            // Step 1b: Create matching Enquiry record for Admin Dashboard
+            try {
+                await Enquiry.create({
+                    firstName: firstName.trim(),
+                    lastName: lastName.trim(),
+                    email: normalizedEmail,
+                    phone: phone.trim(),
+                    address: (address || '').trim(),
+                    message: `Pay Online Payment: $${validatedAmount} AUD (Ref: ${normalizedProjectNumber || orderId})`,
+                    formType: packageDetails.formType || 'finance-plan',
+                    source: 'website',
+                });
+            } catch (eErr) {
+                console.warn('⚠️ Could not save matching enquiry record:', eErr.message);
+            }
+
+            // Step 2: Build Return URL for ANZ Hosted Checkout
+            const reqOrigin = req.get('origin') || req.get('referer');
+            let frontendUrl = (process.env.FRONTEND_URL || '').trim();
+            if (!frontendUrl && reqOrigin) {
+                try {
+                    const parsed = new URL(reqOrigin);
+                    frontendUrl = `${parsed.protocol}//${parsed.host}`;
+                } catch (_) {}
+            }
+
+            // Production safety guard: Normalize apex domain to www
+            if (frontendUrl.includes('aussiesmartenergy.com.au') && !frontendUrl.includes('www.aussiesmartenergy.com.au')) {
+                frontendUrl = frontendUrl.replace('://aussiesmartenergy.com.au', '://www.aussiesmartenergy.com.au');
+            }
+
+            if (!frontendUrl) {
+                frontendUrl = process.env.NODE_ENV === 'production'
+                    ? 'https://www.aussiesmartenergy.com.au'
+                    : 'http://localhost:5173';
+            }
+            frontendUrl = frontendUrl.replace(/\/$/, '');
+            const returnUrl = `${frontendUrl}/payment/result?paymentId=${payment._id}`;
+
+            // Step 3: Create Hosted Checkout Session via ANZ Worldline Service
+            let checkoutSession;
+            try {
+                checkoutSession = await createHostedCheckoutSession({
+                    orderId: payment.orderId,
+                    projectNumber: normalizedProjectNumber || payment.orderId,
+                    amountInCents,
+                    currency: payment.currency,
+                    returnUrl,
+                    customer: payment.customer,
+                    packageDetails: payment.packageDetails,
+                });
+            } catch (sessionErr) {
+                // Prevent orphan PENDING records: mark FAILED immediately with error diagnostics if session init fails
+                payment.status = 'FAILED';
+                payment.lastGatewayError = sessionErr.message || 'Session creation failed';
+                payment.rawResponse = {
+                    error: sessionErr.message || 'Session creation failed',
+                    failedAt: new Date().toISOString(),
+                };
+                await payment.save();
+                throw sessionErr;
+            }
+
+            // Step 4: Update payment record with checkout details
+            payment.hostedCheckoutId = checkoutSession.hostedCheckoutId;
+            payment.redirectUrl = checkoutSession.redirectUrl;
+            payment.rawResponse = checkoutSession.raw || { isMock: checkoutSession.isMock };
+            await payment.save();
+
+            return {
+                httpStatus: 201,
+                created: true,
+                body: {
+                    success: true,
+                    message: 'Hosted checkout session created successfully.',
+                    data: {
+                        paymentId: payment._id,
+                        orderId: payment.orderId,
+                        hostedCheckoutId: payment.hostedCheckoutId,
+                        redirectUrl: payment.redirectUrl,
+                        amount: payment.amount,
+                        currency: payment.currency,
+                        isMock: checkoutSession.isMock || false,
+                    },
+                },
+            };
         });
+
+        if (!isLeader && outcome.created && outcome.httpStatus === 201) {
+            return res.status(200).json({
+                ...outcome.body,
+                reusedSession: true,
+                message: 'Existing checkout session reused.',
+            });
+        }
+
+        return res.status(outcome.httpStatus).json(outcome.body);
     } catch (error) {
         console.error('❌ Error creating payment:', error?.message || error);
         return res.status(400).json({
@@ -461,25 +449,35 @@ export const getPaymentStatus = async (req, res, next) => {
         }
 
         let verificationDelayed = false;
+        let verificationState = 'verified';
+        let statusMessage;
 
         // Only query ANZ Worldline when status is still PENDING
         if (payment.status === 'PENDING' && (payment.hostedCheckoutId || payment.transactionId)) {
             try {
                 const syncResult = await syncPaymentWithGateway(payment, req.query);
                 payment = syncResult.payment;
+                verificationState = syncResult.verificationState || 'verified';
+                verificationDelayed = Boolean(syncResult.verificationDelayed);
             } catch (verr) {
                 verificationDelayed = true;
-                console.warn('⚠️ Could not verify status with ANZ API, returning local record status:', verr.message);
-                try {
-                    payment.lastGatewayError = verr.message;
-                    await payment.save();
-                } catch (_) {}
+                verificationState = 'unavailable';
+                statusMessage = 'Verification temporarily unavailable. Please wait or check again shortly.';
+                console.warn('⚠️ [PaymentStatus] Gateway unavailable, preserving last known status:', verr.message);
+                const reloaded = await Payment.findById(payment._id).catch(() => null);
+                if (reloaded) {
+                    payment = reloaded;
+                }
             }
+        } else if (payment.status === 'SUCCESS' && !payment.confirmationEmailSent) {
+            await notifyCustomerPaymentSuccess(payment).catch(() => {});
         }
 
         return res.json({
             success: true,
+            message: statusMessage,
             data: formatPaymentResponse(payment, {
+                verificationState,
                 verificationDelayed,
                 verified: payment.status === 'SUCCESS',
             }),
@@ -491,13 +489,172 @@ export const getPaymentStatus = async (req, res, next) => {
 };
 
 /**
+ * Process a verified ANZ Worldline webhook event asynchronously after 200 ACK.
+ */
+export const processWebhookEvent = async (event) => {
+    const eventId = event?.id ? String(event.id).trim() : '';
+    const eventType = String(event?.type || '').trim();
+    const hostedCheckoutId =
+        event?.payment?.hostedCheckoutSpecificOutput?.hostedCheckoutId ||
+        event?.hostedCheckoutId ||
+        event?.payment?.hostedCheckoutId ||
+        '';
+    const paymentTransactionId = event?.payment?.id || '';
+    const transactionId = paymentTransactionId || event?.refund?.id || '';
+    const merchantReference =
+        event?.payment?.paymentOutput?.references?.merchantReference ||
+        event?.payment?.paymentOutput?.references?.merchantOrderId ||
+        event?.refund?.refundOutput?.references?.merchantReference ||
+        event?.refund?.refundOutput?.references?.merchantOrderId ||
+        event?.merchantReference ||
+        event?.merchantOrderId ||
+        '';
+
+    // Prioritized lookup: hostedCheckoutId -> transactionId -> orderId -> latest projectNumber
+    let payment = null;
+    if (hostedCheckoutId) {
+        payment = await Payment.findOne({ hostedCheckoutId });
+    }
+    if (!payment && transactionId) {
+        payment = await Payment.findOne({ transactionId });
+    }
+    if (!payment && merchantReference) {
+        payment =
+            (await Payment.findOne({ orderId: merchantReference })) ||
+            (await Payment.findOne({ projectNumber: merchantReference }).sort({ createdAt: -1 }));
+    }
+
+    if (!payment) {
+        console.warn('⚠️ [ANZ Webhook] No matching payment record found:', {
+            eventId,
+            eventType,
+            hostedCheckoutId,
+            transactionId,
+            merchantReference,
+            signatureValid: true,
+        });
+        return { matched: false };
+    }
+
+    if (eventId && Array.isArray(payment.processedWebhookIds) && payment.processedWebhookIds.includes(eventId)) {
+        console.log('ℹ️ [ANZ Webhook] Duplicate event ignored:', {
+            eventId,
+            eventType,
+            merchantReference,
+            hostedCheckoutId,
+            matchedPaymentId: String(payment._id),
+            signatureValid: true,
+            duplicate: true,
+        });
+        return { matched: true, duplicate: true, status: payment.status };
+    }
+
+    return coalesceSync(String(payment._id), async () => {
+        const freshPayment = await Payment.findById(payment._id);
+        if (!freshPayment) return { matched: false };
+
+        if (eventId && freshPayment.processedWebhookIds?.includes(eventId)) {
+            return { matched: true, duplicate: true, status: freshPayment.status };
+        }
+
+        const previousStatus = freshPayment.status;
+        const eventTypeOrStatus = eventType || event.payment?.status || event.refund?.status || '';
+        const webhookRawPaymentStatus = String(event.payment?.status || '').toUpperCase();
+
+        if (paymentTransactionId && !freshPayment.transactionId) {
+            freshPayment.transactionId = paymentTransactionId;
+        }
+
+        if (
+            webhookRawPaymentStatus === 'PENDING_CAPTURE' &&
+            !freshPayment.capturedAt &&
+            !freshPayment.captureRequested &&
+            (freshPayment.hostedCheckoutId || paymentTransactionId || freshPayment.transactionId)
+        ) {
+            // Reconcile via ANZ API so auto-capture + post-capture re-check run idempotently
+            if (eventId) {
+                freshPayment.processedWebhookIds = [...(freshPayment.processedWebhookIds || []), eventId].slice(-50);
+                await freshPayment.save();
+            }
+            const syncRes = await syncPaymentWithGateway(freshPayment);
+            console.log('✅ [ANZ Webhook] Processed PENDING_CAPTURE via gateway sync:', {
+                eventId,
+                eventType,
+                merchantReference,
+                hostedCheckoutId,
+                matchedPaymentId: String(freshPayment._id),
+                signatureValid: true,
+                previousStatus,
+                updatedStatus: syncRes.payment.status,
+            });
+            return { matched: true, duplicate: false, status: syncRes.payment.status };
+        }
+
+        const mappedStatus = mapWorldlineStatusToInternal(eventTypeOrStatus, event);
+
+        if (mappedStatus === 'REFUND_REJECTED') {
+            console.warn('ℹ️ [ANZ Webhook] Refund rejected/cancelled event recorded without downgrading payment:', {
+                eventId,
+                eventType,
+                matchedPaymentId: String(freshPayment._id),
+                preservedStatus: freshPayment.status,
+            });
+        } else {
+            if (canTransitionStatus(freshPayment.status, mappedStatus)) {
+                freshPayment.status = mappedStatus;
+            }
+            const rawGatewayStatus = event.payment?.status || event.refund?.status || eventType;
+            if (rawGatewayStatus) {
+                freshPayment.gatewayStatus = String(rawGatewayStatus);
+            }
+        }
+
+        if (freshPayment.status === 'SUCCESS') {
+            freshPayment.lastGatewayError = '';
+        }
+        freshPayment.lastVerifiedAt = new Date();
+        freshPayment.rawResponse = event;
+
+        if (eventId) {
+            freshPayment.processedWebhookIds = [...(freshPayment.processedWebhookIds || []), eventId].slice(-50);
+        }
+
+        await freshPayment.save();
+
+        if (freshPayment.status === 'SUCCESS') {
+            await notifyCustomerPaymentSuccess(freshPayment).catch(() => {});
+        } else if (freshPayment.status === 'FAILED' && previousStatus !== 'FAILED') {
+            await notifyAdminPaymentAlert(freshPayment, 'FAILED').catch(() => {});
+        }
+
+        console.log('✅ [ANZ Webhook] Processed event:', {
+            eventId,
+            eventType,
+            merchantReference,
+            hostedCheckoutId,
+            matchedPaymentId: String(freshPayment._id),
+            signatureValid: true,
+            previousStatus,
+            updatedStatus: freshPayment.status,
+        });
+
+        return { matched: true, duplicate: false, status: freshPayment.status };
+    });
+};
+
+/**
  * Handle ANZ Worldline Webhooks
+ * Always returns 200 quickly after valid signature verification, then processes safely.
  * @route POST /api/payments/webhook
  */
 export const handleWebhook = async (req, res) => {
     try {
         const verification = await verifyAndParseWebhook(req);
         if (!verification.valid) {
+            console.warn('⚠️ [ANZ Webhook] Invalid signature rejected:', {
+                reason: verification.reason || 'Signature verification failed',
+                signatureValid: false,
+            });
             return res.status(400).json({
                 success: false,
                 message: verification.reason || 'Invalid webhook signature.',
@@ -505,130 +662,32 @@ export const handleWebhook = async (req, res) => {
         }
 
         const event = verification.event || req.body || {};
-        const eventId = event.id ? String(event.id).trim() : '';
 
-        // Extract identifiers matching Online Payments SDK WebhooksEvent schema
-        const hostedCheckoutId =
-            event.payment?.hostedCheckoutSpecificOutput?.hostedCheckoutId ||
-            event.hostedCheckoutId ||
-            event.payment?.hostedCheckoutId ||
-            '';
-        const transactionId = event.payment?.id || event.refund?.id || '';
-        const merchantReference =
-            event.payment?.paymentOutput?.references?.merchantReference ||
-            event.payment?.paymentOutput?.references?.merchantOrderId ||
-            event.merchantReference ||
-            event.merchantOrderId ||
-            '';
-
-        // Prioritized lookup: hostedCheckoutId -> transactionId -> orderId -> latest projectNumber
-        let payment = null;
-        if (hostedCheckoutId) {
-            payment = await Payment.findOne({ hostedCheckoutId });
-        }
-        if (!payment && transactionId) {
-            payment = await Payment.findOne({ transactionId });
-        }
-        if (!payment && merchantReference) {
-            payment =
-                (await Payment.findOne({ orderId: merchantReference })) ||
-                (await Payment.findOne({ projectNumber: merchantReference }).sort({ createdAt: -1 }));
-        }
-
-        if (!payment) {
-            console.warn('⚠️ [ANZ Webhook] No matching payment record found for event:', {
-                eventId,
-                hostedCheckoutId,
-                transactionId,
-                merchantReference,
-            });
-            return res.status(200).json({ success: true, message: 'Webhook acknowledged.' });
-        }
-
-        // Strict idempotency check by ANZ event.id
-        if (eventId && Array.isArray(payment.processedWebhookIds) && payment.processedWebhookIds.includes(eventId)) {
-            return res.status(200).json({
-                success: true,
-                duplicate: true,
-                message: 'Webhook event already processed.',
-            });
-        }
-
-        await coalesceSync(String(payment._id), async () => {
-            const freshPayment = await Payment.findById(payment._id);
-            if (!freshPayment) return;
-
-            if (eventId && freshPayment.processedWebhookIds?.includes(eventId)) {
-                return;
-            }
-
-            const eventTypeOrStatus = event.type || event.payment?.status || event.refund?.status || '';
-            const webhookRawPaymentStatus = String(event.payment?.status || '').toUpperCase();
-
-            // Store transactionId immediately if provided and not yet set
-            if (transactionId && !freshPayment.transactionId) {
-                freshPayment.transactionId = transactionId;
-            }
-
-            // If authorized and awaiting capture, perform authoritative capture & verification via ANZ API
-            if (
-                webhookRawPaymentStatus === 'PENDING_CAPTURE' &&
-                !freshPayment.capturedAt &&
-                !freshPayment.captureRequested &&
-                (freshPayment.hostedCheckoutId || transactionId)
-            ) {
-                try {
-                    const statusResult = freshPayment.hostedCheckoutId
-                        ? await getHostedCheckoutStatus(freshPayment.hostedCheckoutId, {}, {
-                            existingTransactionId: transactionId || freshPayment.transactionId,
-                            alreadyCaptured: false,
-                        })
-                        : await getPaymentByIdFromGateway(transactionId, { alreadyCaptured: false });
-
-                    if (statusResult.captureTriggered) {
-                        freshPayment.captureRequested = true;
-                        freshPayment.capturedAt = new Date();
-                    }
-                    if (canTransitionStatus(freshPayment.status, statusResult.status)) {
-                        freshPayment.status = statusResult.status;
-                    }
-                    if (statusResult.rawStatus) {
-                        freshPayment.gatewayStatus = String(statusResult.rawStatus);
-                    }
-                } catch (capErr) {
-                    console.warn('⚠️ [ANZ Webhook] Capture/verify fallback error:', capErr.message);
-                }
-            } else {
-                const mappedStatus = mapWorldlineStatusToInternal(eventTypeOrStatus, event, {
-                    captureSucceeded: Boolean(freshPayment.capturedAt || freshPayment.captureRequested),
-                });
-
-                if (canTransitionStatus(freshPayment.status, mappedStatus)) {
-                    freshPayment.status = mappedStatus;
-                }
-                if (event.payment?.status || event.type) {
-                    freshPayment.gatewayStatus = String(event.payment?.status || event.type);
-                }
-            }
-
-            if (freshPayment.status === 'SUCCESS') {
-                freshPayment.lastGatewayError = '';
-            }
-            freshPayment.lastVerifiedAt = new Date();
-            freshPayment.rawResponse = event;
-
-            if (eventId) {
-                const updatedIds = [...(freshPayment.processedWebhookIds || []), eventId].slice(-50);
-                freshPayment.processedWebhookIds = updatedIds;
-            }
-
-            await freshPayment.save();
+        // Acknowledge ANZ immediately so gateway never retries due to processing latency
+        res.status(200).json({
+            success: true,
+            received: true,
+            message: 'Webhook received and queued for processing.',
         });
 
-        return res.json({ success: true, message: 'Webhook received and processed.' });
+        const jobPromise = new Promise((resolve) => {
+            setImmediate(async () => {
+                try {
+                    await processWebhookEvent(event);
+                } catch (procErr) {
+                    console.error('❌ [ANZ Webhook] Async processing error:', procErr?.message || procErr);
+                } finally {
+                    pendingWebhookJobs.delete(jobPromise);
+                    resolve();
+                }
+            });
+        });
+        pendingWebhookJobs.add(jobPromise);
     } catch (error) {
-        console.error('❌ Error processing webhook:', error);
-        return res.status(500).json({ success: false, message: 'Webhook processing error.' });
+        console.error('❌ Error verifying webhook:', error);
+        if (!res.headersSent) {
+            return res.status(500).json({ success: false, message: 'Webhook verification error.' });
+        }
     }
 };
 
@@ -790,10 +849,30 @@ export const syncPaymentStatus = async (req, res, next) => {
     }
 };
 
+/**
+ * Admin: Reconcile all PENDING payments against ANZ Worldline immediately
+ * @route POST /api/payments/admin/sync-pending
+ */
+export const syncAllPendingPayments = async (req, res, next) => {
+    try {
+        const result = await reconcilePendingPayments({ forceAll: true });
+        return res.json({
+            success: true,
+            message: result.skipped
+                ? result.message
+                : `Reconciliation complete: checked ${result.checked}, updated ${result.updated}, errors ${result.errors}.`,
+            data: result,
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
 export default {
     createPayment,
     getPaymentStatus,
     handleWebhook,
     getAdminPayments,
     syncPaymentStatus,
+    syncAllPendingPayments,
 };
