@@ -18,6 +18,7 @@ const getGatewayTimeoutMs = () => {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GATEWAY_TIMEOUT_MS;
 };
 
+
 /**
  * Bound any gateway SDK request so stalled sockets never hang Express handlers indefinitely.
  */
@@ -32,6 +33,296 @@ const withTimeout = (promise, timeoutMs, operationName) => {
     });
 
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+};
+
+export const sanitizeGatewayResponseForStorage = (res) => {
+    if (!res || typeof res !== 'object') return res;
+    if ('body' in res || 'status' in res || 'isSuccess' in res) {
+        return {
+            status: res.status,
+            isSuccess: res.isSuccess,
+            body: res.body || undefined,
+        };
+    }
+    return res;
+};
+
+const AU_STATE_REGEX = /\b(NSW|VIC|QLD|WA|SA|TAS|ACT|NT)\b/i;
+const AU_POSTCODE_REGEX = /\b(\d{4})\b/;
+
+/**
+ * Parse real customer billing address fields without fabricating placeholder values.
+ * Returns null if no address or countryCode was provided.
+ */
+export const parseBillingAddress = (customer = {}) => {
+    if (!customer || typeof customer !== 'object') return null;
+
+    const structured = customer.billingAddress && typeof customer.billingAddress === 'object'
+        ? customer.billingAddress
+        : null;
+
+    const rawAddress = String(customer.address || '').trim();
+    const explicitCountry = String(structured?.countryCode || customer.countryCode || '').trim().toUpperCase();
+
+    if (!rawAddress && !structured && !explicitCountry) {
+        return null;
+    }
+
+    const billing = {
+        countryCode: explicitCountry || 'AU',
+    };
+
+    if (structured) {
+        if (structured.street) billing.street = String(structured.street).trim().slice(0, 50);
+        if (structured.houseNumber) billing.houseNumber = String(structured.houseNumber).trim().slice(0, 15);
+        if (structured.city) billing.city = String(structured.city).trim().slice(0, 40);
+        if (structured.state) billing.state = String(structured.state).trim().slice(0, 35);
+        if (structured.zip) billing.zip = String(structured.zip).trim().slice(0, 10);
+        if (Object.keys(billing).length > 1 || explicitCountry) {
+            return billing;
+        }
+        return null;
+    }
+
+    if (!rawAddress) {
+        return explicitCountry ? billing : null;
+    }
+
+    let remaining = rawAddress;
+    const postcodeMatch = remaining.match(AU_POSTCODE_REGEX);
+    if (postcodeMatch) {
+        billing.zip = postcodeMatch[1];
+        remaining = remaining.replace(postcodeMatch[0], ' ');
+    }
+
+    const stateMatch = remaining.match(AU_STATE_REGEX);
+    if (stateMatch) {
+        billing.state = stateMatch[1].toUpperCase();
+        remaining = remaining.replace(stateMatch[0], ' ');
+    }
+
+    const parts = remaining
+        .split(',')
+        .map((p) => p.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
+    if (parts.length >= 2) {
+        billing.street = parts.slice(0, -1).join(', ').slice(0, 50);
+        billing.city = parts[parts.length - 1].slice(0, 40);
+    } else if (parts.length === 1) {
+        billing.street = parts[0].slice(0, 50);
+    }
+
+    return billing;
+};
+
+const formatCustomerContactDetails = (customer = {}) => {
+    const contactDetails = {};
+    const email = String(customer.email || '').trim();
+    const phone = String(customer.phone || '').trim();
+
+    if (email) {
+        contactDetails.emailAddress = email;
+    }
+    if (phone) {
+        contactDetails.phoneNumber = phone;
+        const digits = phone.replace(/\D/g, '');
+        if (/^04\d{8}$/.test(digits)) {
+            contactDetails.mobilePhoneNumber = `+61${digits.slice(1)}`;
+        } else if (/^614\d{8}$/.test(digits)) {
+            contactDetails.mobilePhoneNumber = `+${digits}`;
+        }
+    }
+    return contactDetails;
+};
+
+/**
+ * Extract amountInCents and currencyCode from an ANZ payment/checkout/webhook payload.
+ */
+export const extractGatewayAmountAndCurrency = (payload = {}) => {
+    const paymentOutput =
+        payload?.createdPaymentOutput?.payment?.paymentOutput ||
+        payload?.payment?.paymentOutput ||
+        payload?.paymentOutput ||
+        null;
+    const refundOutput = payload?.refund?.refundOutput || payload?.refundOutput || null;
+
+    const money =
+        paymentOutput?.amountOfMoney ||
+        paymentOutput?.acquiredAmount?.amountOfMoney ||
+        paymentOutput?.acquiredAmount ||
+        refundOutput?.amountOfMoney ||
+        null;
+
+    if (!money || money.amount === undefined || money.amount === null) {
+        return null;
+    }
+
+    const amountInCents = Number(money.amount);
+    if (!Number.isFinite(amountInCents)) {
+        return null;
+    }
+
+    return {
+        amountInCents,
+        currencyCode: String(money.currencyCode || '').trim().toUpperCase(),
+    };
+};
+
+export const extractAcquiredAmountAndCurrency = (payload = {}) => {
+    const paymentOutput =
+        payload?.createdPaymentOutput?.payment?.paymentOutput ||
+        payload?.payment?.paymentOutput ||
+        payload?.paymentOutput ||
+        null;
+    const money = paymentOutput?.acquiredAmount?.amountOfMoney || paymentOutput?.acquiredAmount || null;
+    if (!money || money.amount === undefined || money.amount === null) {
+        return null;
+    }
+    const amountInCents = Number(money.amount);
+    if (!Number.isFinite(amountInCents)) return null;
+    return {
+        amountInCents,
+        currencyCode: String(money.currencyCode || '').trim().toUpperCase(),
+    };
+};
+
+export const extractGatewayMerchantReference = (payload = {}) => {
+    const paymentOutput =
+        payload?.createdPaymentOutput?.payment?.paymentOutput ||
+        payload?.payment?.paymentOutput ||
+        payload?.paymentOutput ||
+        null;
+    const refundOutput = payload?.refund?.refundOutput || payload?.refundOutput || null;
+    return String(
+        paymentOutput?.references?.merchantReference ||
+        paymentOutput?.references?.merchantOrderId ||
+        refundOutput?.references?.merchantReference ||
+        refundOutput?.references?.merchantOrderId ||
+        payload?.merchantReference ||
+        payload?.merchantOrderId ||
+        ''
+    ).trim();
+};
+
+export const extractPaymentTelemetry = (payload = {}) => {
+    const paymentObj =
+        payload?.createdPaymentOutput?.payment ||
+        payload?.payment ||
+        (payload?.statusOutput || payload?.paymentOutput ? payload : null);
+    const paymentOutput = paymentObj?.paymentOutput || payload?.paymentOutput || null;
+    const cardOutput = paymentOutput?.cardPaymentMethodSpecificOutput || null;
+    const statusOutput = paymentObj?.statusOutput || payload?.statusOutput || null;
+    const acquired = extractAcquiredAmountAndCurrency(payload);
+
+    return {
+        statusCode: statusOutput?.statusCode ?? null,
+        statusCategory: String(statusOutput?.statusCategory || '').trim().toUpperCase(),
+        isAuthorized: statusOutput?.isAuthorized ?? null,
+        acquiredAmountInCents: acquired?.amountInCents ?? null,
+        acquiredCurrency: acquired?.currencyCode || '',
+        merchantReference: extractGatewayMerchantReference(payload),
+        threeDSecureStatus: String(cardOutput?.threeDSecureResults?.authenticationStatus || '').trim(),
+        threeDSecureFlow: String(cardOutput?.threeDSecureResults?.flow || '').trim(),
+        authorizationCode: String(cardOutput?.authorisationCode || '').trim(),
+        paymentProductId: cardOutput?.paymentProductId ?? null,
+    };
+};
+
+/**
+ * Derive unambiguous state & capture flags without ever treating auth, capture request,
+ * incomplete 3DS, partial capture, or unknown responses as SUCCESS / CAPTURED.
+ * Does NOT invent a SETTLED state because ANZ Online Payments API does not report bank payout settlement.
+ */
+export const derivePaymentState = ({
+    mappedStatus,
+    rawStatus = '',
+    statusCode = null,
+    isAuthorized = null,
+    acquiredAmountInCents = null,
+    expectedAmountInCents = null,
+    threeDSecureStatus = '',
+}) => {
+    const rawUpper = String(rawStatus || '').trim().toUpperCase();
+    const threeDSUpper = String(threeDSecureStatus || '').trim().toUpperCase();
+    const numericStatusCode = statusCode !== null && statusCode !== undefined && statusCode !== '' ? Number(statusCode) : null;
+
+    if (mappedStatus === 'REFUNDED') {
+        return { status: 'REFUNDED', paymentState: 'REFUNDED', isCaptured: true };
+    }
+    if (mappedStatus === 'CANCELLED') {
+        return { status: 'CANCELLED', paymentState: 'CANCELLED', isCaptured: false };
+    }
+    if (
+        mappedStatus === 'FAILED' ||
+        rawUpper === 'REJECTED_CAPTURE' ||
+        rawUpper.endsWith('.REJECTED_CAPTURE') ||
+        numericStatusCode === 93
+    ) {
+        return { status: 'FAILED', paymentState: 'FAILED', isCaptured: false };
+    }
+    if (mappedStatus === 'UNKNOWN') {
+        return { status: 'UNKNOWN', paymentState: 'UNKNOWN', isCaptured: false };
+    }
+
+    if (
+        rawUpper === 'PENDING_AUTHENTICATION' ||
+        rawUpper.endsWith('.PENDING_AUTHENTICATION') ||
+        rawUpper === 'AUTHENTICATION_REQUESTED'
+    ) {
+        return { status: 'PENDING', paymentState: 'PENDING_AUTHENTICATION', isCaptured: false };
+    }
+
+    if (
+        rawUpper === 'CAPTURE_REQUESTED' ||
+        rawUpper.endsWith('.CAPTURE_REQUESTED') ||
+        [4, 91, 92, 99].includes(numericStatusCode)
+    ) {
+        return { status: 'PENDING', paymentState: 'CAPTURE_REQUESTED', isCaptured: false };
+    }
+
+    if (
+        rawUpper === 'PENDING_CAPTURE' ||
+        rawUpper.endsWith('.PENDING_CAPTURE') ||
+        numericStatusCode === 5 ||
+        numericStatusCode === 56
+    ) {
+        return {
+            status: 'PENDING',
+            paymentState: isAuthorized === false ? 'PENDING' : 'AUTHORIZED',
+            isCaptured: false,
+        };
+    }
+
+    if (mappedStatus === 'SUCCESS') {
+        if (
+            acquiredAmountInCents !== null &&
+            expectedAmountInCents !== null &&
+            acquiredAmountInCents < expectedAmountInCents
+        ) {
+            return {
+                status: 'PENDING',
+                paymentState: acquiredAmountInCents > 0 ? 'CAPTURE_REQUESTED' : 'AUTHORIZED',
+                isCaptured: false,
+                captureIncomplete: true,
+            };
+        }
+        if (['N', 'R', 'C'].includes(threeDSUpper)) {
+            return {
+                status: 'PENDING',
+                paymentState: 'PENDING_AUTHENTICATION',
+                isCaptured: false,
+                threeDSIncomplete: true,
+            };
+        }
+        return { status: 'SUCCESS', paymentState: 'CAPTURED', isCaptured: true };
+    }
+
+    return {
+        status: 'PENDING',
+        paymentState: isAuthorized === true ? 'AUTHORIZED' : 'PENDING',
+        isCaptured: false,
+    };
 };
 
 const extractGatewayErrorMessage = (response, fallbackMessage = 'ANZ Worldline Gateway error') => {
@@ -55,6 +346,9 @@ export const maskCredential = (val) => {
     return `${trimmed.substring(0, 4)}...${trimmed.substring(trimmed.length - 4)}`;
 };
 
+export const LIVE_ANZ_HOST = 'payment.anzworldline-solutions.com.au';
+export const PREPROD_ANZ_HOST = 'payment.preprod.anzworldline-solutions.com.au';
+
 export const isPlaceholder = (val) => {
     if (!val) return true;
     const lower = String(val).trim().toLowerCase();
@@ -71,79 +365,184 @@ export const isPlaceholder = (val) => {
         lower === 'your_secret_api_key' ||
         lower === 'your_api_secret_here' ||
         lower === 'sandbox_api_secret' ||
-        lower === 'your_anz_api_secret'
+        lower === 'your_anz_api_secret' ||
+        lower === 'sandbox_webhook_secret' ||
+        lower === 'your_anz_webhook_secret' ||
+        lower === 'your_webhook_secret' ||
+        lower === 'your_webhook_key_id' ||
+        lower === 'your_anz_webhook_key_id' ||
+        lower === 'sandbox_webhook_key_id'
     );
 };
 
 export const getCredentials = () => {
+    const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
     const paymentMode = (process.env.PAYMENT_MODE || '').trim().toLowerCase();
+    const rawAnzEnvs = [
+        process.env.ANZ_ENV,
+        process.env.ANZ_ENVIRONMENT,
+        process.env.ANZ_WORLDLINE_ENVIRONMENT,
+    ]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean);
+    const uniqueAnzEnvs = Array.from(new Set(rawAnzEnvs));
+    const hasConflictingAnzEnv = uniqueAnzEnvs.length > 1;
+    const explicitAnzEnv = uniqueAnzEnvs[0] || '';
+
     const env = (
-        process.env.ANZ_ENV ||
-        process.env.ANZ_ENVIRONMENT ||
-        process.env.ANZ_WORLDLINE_ENVIRONMENT ||
-        (paymentMode === 'production' ? 'production' : 'sandbox')
+        explicitAnzEnv ||
+        (paymentMode === 'production' ? 'production' : nodeEnv === 'production' ? '' : 'sandbox')
     ).trim().toLowerCase();
 
-    const apiKeyId = process.env.ANZ_API_KEY || process.env.ANZ_WORLDLINE_API_KEY;
-    const secretApiKey = process.env.ANZ_API_SECRET || process.env.ANZ_WORLDLINE_API_SECRET;
-    const merchantId = process.env.ANZ_MERCHANT_ID || process.env.ANZ_WORLDLINE_MERCHANT_ID;
+    const apiKeyId = (process.env.ANZ_API_KEY || process.env.ANZ_WORLDLINE_API_KEY || '').trim();
+    const secretApiKey = (process.env.ANZ_API_SECRET || process.env.ANZ_WORLDLINE_API_SECRET || '').trim();
+    const merchantId = (process.env.ANZ_MERCHANT_ID || process.env.ANZ_WORLDLINE_MERCHANT_ID || '').trim();
+    const webhookKeyId = (process.env.ANZ_WEBHOOK_KEY_ID || process.env.ANZ_WORLDLINE_WEBHOOK_KEY_ID || '').trim();
+    const webhookSecret = (process.env.ANZ_WORLDLINE_WEBHOOK_SECRET || process.env.ANZ_WEBHOOK_SECRET || '').trim();
 
-    const isProd = env === 'production' || env === 'prod' || paymentMode === 'production';
-    const isSimulation = paymentMode === 'simulation' && !isProd;
+    const isProd =
+        nodeEnv === 'production' ||
+        env === 'production' ||
+        env === 'prod' ||
+        paymentMode === 'production';
+    const isSimulation = nodeEnv !== 'production' && paymentMode === 'simulation' && !isProd;
 
-    const defaultEndpoint = isProd
-        ? 'payment.anzworldline-solutions.com.au'
-        : 'payment.preprod.anzworldline-solutions.com.au';
+    const defaultEndpoint = isProd ? LIVE_ANZ_HOST : PREPROD_ANZ_HOST;
 
-    const configuredEndpoint = process.env.ANZ_API_ENDPOINT || process.env.ANZ_WORLDLINE_API_ENDPOINT;
-    const rawEndpoint = configuredEndpoint ? configuredEndpoint : defaultEndpoint;
+    const configuredEndpoint = (process.env.ANZ_API_ENDPOINT || process.env.ANZ_WORLDLINE_API_ENDPOINT || '').trim();
+    const rawEndpoint = configuredEndpoint || defaultEndpoint;
 
     const host = rawEndpoint
         .replace(/^https?:\/\//i, '')
         .replace(/\/.*$/, '')
         .trim();
 
-    return { env, paymentMode, isProd, isSimulation, apiKeyId, secretApiKey, merchantId, rawEndpoint, host };
+    return {
+        nodeEnv,
+        env,
+        explicitAnzEnv,
+        hasConflictingAnzEnv,
+        paymentMode,
+        isProd,
+        isSimulation,
+        apiKeyId,
+        secretApiKey,
+        merchantId,
+        webhookKeyId,
+        webhookSecret,
+        configuredEndpoint,
+        rawEndpoint,
+        host,
+    };
 };
 
 /**
- * Perform safe server-side verification of ANZ Worldline environment variables
+ * Perform strict server-side verification of ANZ Worldline environment variables.
+ * Never silently downgrades NODE_ENV=production to sandbox or simulation on contradictory/missing config.
  */
 export const verifyAnzWorldlineConfig = () => {
-    const { env, isProd, isSimulation, apiKeyId, secretApiKey, merchantId, host } = getCredentials();
+    const {
+        nodeEnv,
+        env,
+        explicitAnzEnv,
+        hasConflictingAnzEnv,
+        paymentMode,
+        isProd,
+        isSimulation,
+        apiKeyId,
+        secretApiKey,
+        merchantId,
+        webhookKeyId,
+        webhookSecret,
+        host,
+    } = getCredentials();
+
     const missingOrInvalid = [];
+    const errors = [];
 
-    if (!merchantId || isPlaceholder(merchantId)) {
-        missingOrInvalid.push('ANZ_MERCHANT_ID');
-    }
-    if (!apiKeyId || isPlaceholder(apiKeyId)) {
-        missingOrInvalid.push('ANZ_API_KEY');
-    }
-    if (!secretApiKey || isPlaceholder(secretApiKey)) {
-        missingOrInvalid.push('ANZ_API_SECRET');
+    if (hasConflictingAnzEnv) {
+        errors.push('Conflicting ANZ environment variables configured (ANZ_ENV / ANZ_ENVIRONMENT / ANZ_WORLDLINE_ENVIRONMENT).');
     }
 
-    if (missingOrInvalid.length > 0) {
-        if (isProd) {
-            console.error(`❌ [ANZ Worldline Production Error] Missing or unconfigured required production environment variable(s): ${missingOrInvalid.join(', ')}`);
-        } else {
-            console.warn(`⚠️ [ANZ Worldline Config Notice] Unconfigured environment variable(s): ${missingOrInvalid.join(', ')}.`);
+    if (nodeEnv === 'production') {
+        if (paymentMode === 'simulation') {
+            errors.push('NODE_ENV=production cannot run in simulation/mock mode (PAYMENT_MODE=simulation).');
+        } else if (paymentMode && paymentMode !== 'production') {
+            errors.push(`NODE_ENV=production contradicts PAYMENT_MODE='${paymentMode}' (must be 'production').`);
         }
+
+        if (explicitAnzEnv && explicitAnzEnv !== 'production' && explicitAnzEnv !== 'prod') {
+            errors.push(`NODE_ENV=production contradicts ANZ environment '${explicitAnzEnv}' (must be 'production').`);
+        }
+
+        if (!explicitAnzEnv && !paymentMode) {
+            errors.push('NODE_ENV=production requires explicit live ANZ environment flags (ANZ_ENVIRONMENT=production and/or PAYMENT_MODE=production).');
+        }
+
+        if (host.toLowerCase() !== LIVE_ANZ_HOST) {
+            errors.push(`NODE_ENV=production requires live ANZ endpoint '${LIVE_ANZ_HOST}', but resolved '${host || 'unset'}'.`);
+        }
+
+        if (!merchantId || isPlaceholder(merchantId)) missingOrInvalid.push('ANZ_MERCHANT_ID');
+        if (!apiKeyId || isPlaceholder(apiKeyId)) missingOrInvalid.push('ANZ_API_KEY');
+        if (!secretApiKey || isPlaceholder(secretApiKey)) missingOrInvalid.push('ANZ_API_SECRET');
+        if (!webhookKeyId || isPlaceholder(webhookKeyId)) missingOrInvalid.push('ANZ_WEBHOOK_KEY_ID');
+        if (!webhookSecret || isPlaceholder(webhookSecret)) missingOrInvalid.push('ANZ_WEBHOOK_SECRET');
+    } else {
+        // Non-production runtime must NEVER accidentally point at live ANZ production
+        if (paymentMode === 'production') {
+            errors.push(`Non-production NODE_ENV ('${nodeEnv || 'unset'}') cannot activate PAYMENT_MODE=production.`);
+        }
+        if (explicitAnzEnv === 'production' || explicitAnzEnv === 'prod') {
+            errors.push(`Non-production NODE_ENV ('${nodeEnv || 'unset'}') cannot activate live ANZ environment '${explicitAnzEnv}'.`);
+        }
+        if (host.toLowerCase() === LIVE_ANZ_HOST) {
+            errors.push(`Non-production NODE_ENV ('${nodeEnv || 'unset'}') cannot target live ANZ endpoint '${LIVE_ANZ_HOST}'.`);
+        }
+
+        if (!isSimulation) {
+            if (!merchantId || isPlaceholder(merchantId)) missingOrInvalid.push('ANZ_MERCHANT_ID');
+            if (!apiKeyId || isPlaceholder(apiKeyId)) missingOrInvalid.push('ANZ_API_KEY');
+            if (!secretApiKey || isPlaceholder(secretApiKey)) missingOrInvalid.push('ANZ_API_SECRET');
+        }
+    }
+
+    if (missingOrInvalid.length > 0 || errors.length > 0) {
+        const combinedParts = [];
+        if (missingOrInvalid.length > 0) {
+            combinedParts.push(`Missing or placeholder environment variable(s): ${missingOrInvalid.join(', ')}`);
+        }
+        if (errors.length > 0) {
+            combinedParts.push(...errors);
+        }
+        const message = `ANZ Worldline Gateway Configuration Error: ${combinedParts.join(' ')}`;
+
+        if (nodeEnv === 'production' || isProd) {
+            console.error(`❌ [ANZ Worldline Production Error] ${message}`);
+        } else {
+            console.warn(`⚠️ [ANZ Worldline Config Notice] ${message}`);
+        }
+
         return {
             isValid: false,
+            isProd,
+            env,
+            host,
             missingVars: missingOrInvalid,
-            message: `ANZ Worldline Gateway Configuration Error: Missing required environment variable(s): ${missingOrInvalid.join(', ')}. Please update server/.env with valid credentials.`,
+            errors,
+            message,
         };
     }
 
-    const expectedProdHost = 'payment.anzworldline-solutions.com.au';
-    const isProdHost = host.toLowerCase() === expectedProdHost;
-
-    if (isProd && !isProdHost) {
-        console.warn(`⚠️ [ANZ Worldline Config Warning] Production mode active, but endpoint '${host}' does not match official ANZ Worldline production endpoint 'https://${expectedProdHost}/'.`);
+    if (nodeEnv !== 'production' && !isSimulation && (!webhookSecret || isPlaceholder(webhookSecret))) {
+        console.warn('⚠️ [ANZ Worldline Config Notice] ANZ_WEBHOOK_SECRET is not configured; signed sandbox webhooks will be rejected.');
     }
 
-    console.log(`🔒 [ANZ Worldline Config Verified] Mode: ${isProd ? 'PRODUCTION' : (isSimulation ? 'SIMULATION' : 'SANDBOX')} | Environment: ${env} | Endpoint: https://${host}/ | Merchant ID: ${maskCredential(merchantId)} | API Key: ${maskCredential(apiKeyId)}`);
+    if (nodeEnv === 'production' && !process.env.FRONTEND_URL) {
+        console.warn('⚠️ [ANZ Worldline Config Warning] FRONTEND_URL is not explicitly set; falling back to https://www.aussiesmartenergy.com.au.');
+    }
+
+    console.log(`🔒 [ANZ Worldline Config Verified] Mode: ${isProd ? 'PRODUCTION' : (isSimulation ? 'SIMULATION' : 'SANDBOX')} | Environment: ${env} | Endpoint: https://${host}/ | Merchant ID: ${maskCredential(merchantId)} | API Key: ${maskCredential(apiKeyId)} | Webhook Key ID: ${maskCredential(webhookKeyId)} | Webhook Secret: ${maskCredential(webhookSecret)}`);
 
     return {
         isValid: true,
@@ -152,7 +551,23 @@ export const verifyAnzWorldlineConfig = () => {
         isProd,
         merchantIdMasked: maskCredential(merchantId),
         apiKeyIdMasked: maskCredential(apiKeyId),
+        webhookKeyIdConfigured: Boolean(webhookKeyId && !isPlaceholder(webhookKeyId)),
+        webhookSecretConfigured: Boolean(webhookSecret && !isPlaceholder(webhookSecret)),
     };
+};
+
+/**
+ * Startup gate: throws if gateway configuration is missing, contradictory, or unsafe for NODE_ENV.
+ */
+export const assertValidAnzStartupConfig = () => {
+    const result = verifyAnzWorldlineConfig();
+    if (!result.isValid) {
+        const err = new Error(result.message);
+        err.code = 'ANZ_CONFIG_INVALID';
+        err.details = result;
+        throw err;
+    }
+    return result;
 };
 
 /**
@@ -208,14 +623,49 @@ export const __setSdkClientForTests = (client) => {
 };
 
 /**
+ * Verify that an ANZ Worldline payment object strictly qualifies for auto-capture.
+ * Requires explicit authorization (PENDING_CAPTURE + isAuthorized === true + compatible statusCode/statusCategory)
+ * and rejects already-captured, capture-requested, or ambiguous states.
+ */
+export const isEligibleForAutoCapture = (paymentObj, options = {}) => {
+    if (!paymentObj?.id) {
+        return { eligible: false, reason: 'missing_payment_id' };
+    }
+    if (options.skipAutoCapture || options.alreadyCaptured) {
+        return { eligible: false, reason: options.alreadyCaptured ? 'already_captured_or_requested' : 'skip_auto_capture' };
+    }
+
+    const pStatus = String(paymentObj.status || '').trim().toUpperCase();
+    const statusCategory = String(paymentObj.statusOutput?.statusCategory || '').trim().toUpperCase();
+    const rawCode = paymentObj.statusOutput?.statusCode;
+    const statusCode = rawCode !== null && rawCode !== undefined && rawCode !== '' ? Number(rawCode) : null;
+    const isAuthorized = paymentObj.statusOutput?.isAuthorized;
+
+    if (pStatus !== 'PENDING_CAPTURE') {
+        return { eligible: false, reason: `status_${pStatus || 'empty'}` };
+    }
+    if (isAuthorized !== true) {
+        return { eligible: false, reason: 'not_explicitly_authorized' };
+    }
+    if (statusCode !== null && ![5, 56].includes(statusCode)) {
+        return { eligible: false, reason: `ineligible_status_code_${statusCode}` };
+    }
+    if (statusCategory && !['PENDING_MERCHANT', 'PENDING_APPROVAL'].includes(statusCategory)) {
+        return { eligible: false, reason: `ineligible_status_category_${statusCategory}` };
+    }
+
+    return { eligible: true, reason: 'authorized_pending_capture' };
+};
+
+/**
  * Idempotently capture an authorized payment in PENDING_CAPTURE state.
  */
 export const captureAuthorizedPayment = async (client, merchantId, paymentId, alreadyCaptured = false) => {
     if (!client || !merchantId || !paymentId) {
-        return { attempted: false, captured: false, alreadyCaptured };
+        return { attempted: false, captured: false, alreadyCaptured: Boolean(alreadyCaptured) };
     }
     if (alreadyCaptured) {
-        return { attempted: false, captured: true, alreadyCaptured: true, status: 'CAPTURE_REQUESTED' };
+        return { attempted: false, captured: false, alreadyCaptured: true, skipped: true };
     }
 
     try {
@@ -279,7 +729,38 @@ export const createHostedCheckoutSession = async ({
     }
 
     const client = getSdkClient();
-    const formattedProjectNumber = projectNumber || orderId;
+    // Always send the unique immutable orderId as gateway merchantReference so shared projectNumber values
+    // can never cause webhook/reference collisions across separate customer orders.
+    const uniqueMerchantRef = String(orderId || projectNumber || '').trim();
+
+    const contactDetails = formatCustomerContactDetails(customer);
+    const billingAddress = parseBillingAddress(customer);
+    const firstName = String(customer.firstName || '').trim();
+    const lastName = String(customer.lastName || '').trim();
+
+    const customerPayload = {};
+    if (Object.keys(contactDetails).length > 0) {
+        customerPayload.contactDetails = contactDetails;
+    }
+    if (firstName || lastName) {
+        customerPayload.personalInformation = {
+            name: {
+                ...(firstName ? { firstName } : {}),
+                ...(lastName ? { surname: lastName } : {}),
+            },
+        };
+    }
+    if (billingAddress) {
+        customerPayload.billingAddress = billingAddress;
+    }
+
+    const threeDSecure = {
+        skipAuthentication: false,
+        challengeIndicator: 'no-preference',
+    };
+    if (process.env.ANZ_3DS_CHALLENGE_CANVAS_SIZE) {
+        threeDSecure.challengeCanvasSize = process.env.ANZ_3DS_CHALLENGE_CANVAS_SIZE.trim();
+    }
 
     const createHostedCheckoutRequest = {
         order: {
@@ -287,28 +768,15 @@ export const createHostedCheckoutSession = async ({
                 amount: amountInCents,
                 currencyCode: currency.toUpperCase(),
             },
-            customer: {
-                contactDetails: {
-                    emailAddress: customer.email || '',
-                    phoneNumber: customer.phone || '',
-                },
-                personalInformation: {
-                    name: {
-                        firstName: customer.firstName || 'Customer',
-                        surname: customer.lastName || 'Valued',
-                    },
-                },
-                billingAddress: {
-                    countryCode: customer.countryCode || 'AU',
-                    street: customer.address || 'Australian Address',
-                },
-            },
+            ...(Object.keys(customerPayload).length > 0 ? { customer: customerPayload } : {}),
             references: {
-                merchantReference: formattedProjectNumber.substring(0, 50),
+                merchantReference: uniqueMerchantRef.substring(0, 50),
             },
         },
         cardPaymentMethodSpecificInput: {
             authorizationMode: 'SALE',
+            transactionChannel: 'ECOMMERCE',
+            threeDSecure,
         },
         hostedCheckoutSpecificInput: {
             locale: 'en_AU',
@@ -363,7 +831,7 @@ export const createHostedCheckoutSession = async ({
                         redirectUrl,
                         RETURNMAC: body.RETURNMAC || '',
                         isMock: false,
-                        raw: response,
+                        raw: sanitizeGatewayResponseForStorage(response),
                     };
                 }
 
@@ -374,10 +842,17 @@ export const createHostedCheckoutSession = async ({
                 console.warn(`⚠️ [ANZ Worldline Development Notice] Gateway returned ${apiErrMsg}. Development simulation active.`);
             }
         } catch (error) {
-            console.error('❌ [ANZ Worldline API] CreateHostedCheckout Exception:', error?.response || error?.message || error);
+            console.error('❌ [ANZ Worldline API] CreateHostedCheckout Exception:', {
+                status: error?.status || error?.response?.status || null,
+                code: error?.code || null,
+                message: error?.message || 'Unknown gateway error',
+                errors: error?.body?.errors || error?.response?.body?.errors || undefined,
+            });
 
             if (!isSimulation) {
-                throw new Error(error?.message || 'ANZ Worldline Payment Gateway communication failed.');
+                const wrappedErr = new Error(error?.message || 'ANZ Worldline Payment Gateway communication failed.');
+                if (error?.code) wrappedErr.code = error.code;
+                throw wrappedErr;
             }
         }
     } else if (!isSimulation) {
@@ -416,11 +891,8 @@ const resolvePaymentWithAutoCapture = async (client, merchantId, paymentObj, opt
     let rawStatus = effectivePayment?.status || '';
     let captureResult = null;
 
-    if (
-        effectivePayment?.id &&
-        String(effectivePayment.status || '').toUpperCase() === 'PENDING_CAPTURE' &&
-        effectivePayment.statusOutput?.isAuthorized !== false
-    ) {
+    const eligibility = isEligibleForAutoCapture(effectivePayment, options);
+    if (eligibility.eligible) {
         captureResult = await captureAuthorizedPayment(
             client,
             merchantId,
@@ -514,15 +986,22 @@ export const getPaymentByIdFromGateway = async (transactionId, options = {}) => 
     );
 
     const rawStatus = resolvedRawStatus || paymentObj.status || paymentObj.statusOutput?.statusCategory || '';
-    const mappedStatus = mapWorldlineStatusToInternal(rawStatus, { createdPaymentOutput: { payment: paymentObj } });
+    const wrappedPayload = { createdPaymentOutput: { payment: paymentObj } };
+    const mappedStatus = mapWorldlineStatusToInternal(rawStatus, wrappedPayload);
+    const gatewayMoney = extractGatewayAmountAndCurrency({ payment: paymentObj });
+    const telemetry = extractPaymentTelemetry(wrappedPayload);
 
     return {
         status: mappedStatus,
         rawStatus,
+        ...telemetry,
         transactionId: paymentObj.id || transactionId,
+        relatedTransactionIds: Array.from(new Set([transactionId, initialPaymentObj?.id, paymentObj?.id].filter(Boolean))),
+        gatewayAmountInCents: gatewayMoney?.amountInCents ?? null,
+        gatewayCurrency: gatewayMoney?.currencyCode || '',
         captureTriggered: Boolean(captureResult?.captured),
         captureError: captureResult?.error || '',
-        response: paymentObj !== initialPaymentObj ? { ...response, body: paymentObj } : response,
+        response: sanitizeGatewayResponseForStorage(paymentObj !== initialPaymentObj ? { ...response, body: paymentObj } : response),
         isMock: false,
     };
 };
@@ -623,14 +1102,22 @@ export const getHostedCheckoutStatus = async (hostedCheckoutId, queryParams = {}
             : body;
 
         const mappedStatus = mapWorldlineStatusToInternal(rawStatus, effectiveBody);
+        const gatewayMoney = extractGatewayAmountAndCurrency(effectiveBody);
+        const telemetry = extractPaymentTelemetry(effectiveBody);
 
         return {
             status: mappedStatus,
             rawStatus,
-            transactionId,
+            ...telemetry,
+            transactionId: effectivePayment?.id || transactionId,
+            relatedTransactionIds: Array.from(
+                new Set([createdPayment?.id, effectivePayment?.id, transactionId].filter(Boolean))
+            ),
+            gatewayAmountInCents: gatewayMoney?.amountInCents ?? null,
+            gatewayCurrency: gatewayMoney?.currencyCode || '',
             captureTriggered: Boolean(captureResult?.captured),
             captureError: captureResult?.error || '',
-            response: effectiveBody !== body ? { ...response, body: effectiveBody } : response,
+            response: sanitizeGatewayResponseForStorage(effectiveBody !== body ? { ...response, body: effectiveBody } : response),
             isMock: false,
         };
     } catch (error) {
@@ -660,19 +1147,27 @@ const FAILED_TOKENS = [
     'FAILED',
     'CHARGEBACKED',
     'UNSUCCESSFUL',
+    'EXPIRED',
+    'SESSION_EXPIRED',
+    'AUTHORIZATION_EXPIRED',
     'EXPIRED_NO_SESSION',
     'NO_CHECKOUT_SESSION',
+    '93',
 ];
 const PENDING_TOKENS = [
     'CREATED',
     'REDIRECTED',
     'PENDING_PAYMENT',
     'PENDING_COMPLETION',
+    'PENDING_AUTHENTICATION',
+    'AUTHENTICATION_REQUESTED',
+    'PENDING_ONLINE_VALIDATION',
     'AUTHORIZATION_REQUESTED',
     'CAPTURE_REQUESTED',
     'PENDING_CAPTURE',
     'IN_PROGRESS',
     'PAYMENT_CREATED',
+    'PAYMENT_CREATED_PENDING',
     'PENDING_APPROVAL',
     'PENDING_FRAUD_APPROVAL',
     'WAITING_FOR_PAYMENT',
@@ -680,8 +1175,14 @@ const PENDING_TOKENS = [
     'PENDING_CONNECT_OR_3RD_PARTY',
     'REQUIRES_APPROVAL',
     'STATUS_UNKNOWN',
+    '4',
+    '5',
+    '56',
+    '91',
+    '92',
+    '99',
 ];
-const SUCCESS_TOKENS = ['PAID', 'CAPTURED', 'COMPLETED', 'PAYMENT_CREATED_SUCCESS', '9', '91', '900'];
+const SUCCESS_TOKENS = ['PAID', 'CAPTURED', 'COMPLETED', 'PAYMENT_CREATED_SUCCESS', '9', '900'];
 
 export const KNOWN_WORLDLINE_STATUSES = new Set([
     ...REFUND_REJECTED_TOKENS,
@@ -783,12 +1284,16 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
     }
 
     // 3. Failed / Rejected / Ineligible states
+    const numericStatusCode =
+        statusCode !== null && statusCode !== undefined && statusCode !== '' ? Number(statusCode) : null;
+
     if (
         FAILED_TOKENS.includes(pStatus) ||
         FAILED_TOKENS.includes(statusUpper) ||
         FAILED_TOKENS.includes(checkoutStatus) ||
         FAILED_TOKENS.includes(category) ||
         FAILED_TOKENS.includes(statusCategory) ||
+        numericStatusCode === 93 ||
         statusUpper.includes('REJECTED') ||
         statusUpper.includes('FAILED') ||
         statusUpper.endsWith('.CHARGEBACKED')
@@ -800,6 +1305,7 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
     if (
         PENDING_TOKENS.includes(pStatus) ||
         PENDING_TOKENS.includes(statusUpper) ||
+        [4, 5, 56, 91, 92, 99].includes(numericStatusCode) ||
         statusUpper.endsWith('.PENDING_CAPTURE') ||
         statusUpper.endsWith('.AUTHORIZATION_REQUESTED') ||
         statusUpper.endsWith('.CAPTURE_REQUESTED') ||
@@ -815,7 +1321,7 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
         SUCCESS_TOKENS.includes(statusUpper) ||
         statusUpper.endsWith('.PAID') ||
         statusUpper.endsWith('.CAPTURED') ||
-        (!pStatus && (category === 'SUCCESSFUL' || statusCategory === 'COMPLETED' || statusCode === 9 || statusCode === 91))
+        (!pStatus && (category === 'SUCCESSFUL' || statusCategory === 'COMPLETED' || statusCode === 9))
     ) {
         return 'SUCCESS';
     }
@@ -825,12 +1331,13 @@ export const mapWorldlineStatusToInternal = (rawStatus, responseObj = {}) => {
         console.warn(`[ANZ] Unmapped status: ${unmappedCandidate}`);
     }
 
-    // 6. Checkout-level pending fallback
-    if (PENDING_TOKENS.includes(checkoutStatus) || PENDING_TOKENS.includes(statusCategory)) {
+    // 6. Checkout-level pending fallback ONLY when there is no payment-level status overriding it
+    if (!pStatus && (PENDING_TOKENS.includes(checkoutStatus) || PENDING_TOKENS.includes(statusCategory))) {
         return 'PENDING';
     }
 
-    return 'PENDING';
+    // Ambiguous or unrecognized gateway statuses must be preserved as UNKNOWN, never SUCCESS
+    return 'UNKNOWN';
 };
 
 const safeTimingCompare = (a, b) => {
@@ -845,10 +1352,10 @@ const safeTimingCompare = (a, b) => {
  * Always awaits SDK verification and hashes exact rawBody bytes.
  */
 export const verifyAndParseWebhook = async (req) => {
-    const { isProd } = getCredentials();
+    const { isProd, nodeEnv, webhookKeyId, webhookSecret } = getCredentials();
+    const strictProd = isProd || nodeEnv === 'production';
     const signature = req.headers['x-gcs-signature'] || req.headers['x-anz-signature'];
     const keyId = req.headers['x-gcs-keyid'];
-    const webhookSecret = process.env.ANZ_WORLDLINE_WEBHOOK_SECRET || process.env.ANZ_WEBHOOK_SECRET;
 
     const rawBody = req.rawBody
         ? req.rawBody
@@ -867,10 +1374,25 @@ export const verifyAndParseWebhook = async (req) => {
         }
     }
 
+    if (strictProd) {
+        if (!webhookSecret || isPlaceholder(webhookSecret) || !webhookKeyId || isPlaceholder(webhookKeyId)) {
+            console.warn('⚠️ [ANZ Webhook Rejected] Webhook key ID or secret is missing in production mode.');
+            return { valid: false, reason: 'Production webhook key ID and secret are not configured.' };
+        }
+        if (!req.headers['x-gcs-signature'] || !keyId) {
+            console.warn('⚠️ [ANZ Webhook Rejected] Missing required X-GCS-Signature or X-GCS-KeyId header in production mode.');
+            return { valid: false, reason: 'Missing required X-GCS-Signature or X-GCS-KeyId header in production mode.' };
+        }
+    }
+
     if (!signature || !webhookSecret) {
-        if (isProd) {
-            console.warn('⚠️ [ANZ Webhook Rejected] Missing signature header or secret key in production mode.');
-            return { valid: false, reason: 'Missing signature header or webhook secret in production mode.' };
+        if (webhookSecret && !signature) {
+            console.warn('⚠️ [ANZ Webhook Rejected] Missing signature header while webhook secret is configured.');
+            return { valid: false, reason: 'Missing webhook signature header.' };
+        }
+        if (signature && !webhookSecret) {
+            console.warn('⚠️ [ANZ Webhook Rejected] Signature provided but webhook secret is not configured.');
+            return { valid: false, reason: 'Webhook secret is not configured.' };
         }
         return { valid: true, event: parsedBody, unverifiedDev: true };
     }
@@ -879,7 +1401,12 @@ export const verifyAndParseWebhook = async (req) => {
     if (req.headers['x-gcs-signature'] && keyId) {
         try {
             const webhooksHelper = onlinePaymentsSdk.webhooks.init({
-                getSecretKey: async () => webhookSecret,
+                getSecretKey: async (incomingKeyId) => {
+                    if (webhookKeyId && incomingKeyId && String(incomingKeyId).trim() !== webhookKeyId) {
+                        throw new Error(`Unknown webhook key ID '${incomingKeyId}'.`);
+                    }
+                    return webhookSecret;
+                },
             });
             const event = await webhooksHelper.unmarshal(rawBody, req.headers);
             return { valid: true, event };
@@ -889,7 +1416,11 @@ export const verifyAndParseWebhook = async (req) => {
         }
     }
 
-    // Fallback HMAC-SHA256 verification when custom header x-anz-signature is used without X-GCS-KeyId
+    if (strictProd) {
+        return { valid: false, reason: 'Standard X-GCS-Signature and X-GCS-KeyId headers are required in production.' };
+    }
+
+    // Non-production HMAC-SHA256 fallback only when custom header x-anz-signature is used without X-GCS-KeyId
     try {
         const expectedBase64 = crypto
             .createHmac('sha256', webhookSecret)
@@ -920,6 +1451,9 @@ export const verifyWebhookSignature = async (req) => {
 };
 
 export default {
+    getCredentials,
+    verifyAnzWorldlineConfig,
+    assertValidAnzStartupConfig,
     createHostedCheckoutSession,
     getHostedCheckoutStatus,
     getPaymentByIdFromGateway,

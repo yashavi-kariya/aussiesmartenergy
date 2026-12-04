@@ -20,7 +20,71 @@ const AdminPayments = () => {
   const navigate = useNavigate();
 
   const [payments, setPayments] = useState([]);
-  const [stats, setStats] = useState({ total: 0, success: 0, pending: 0, failed: 0, cancelled: 0, totalRevenue: 0 });
+  const [stats, setStats] = useState({
+    total: 0,
+    success: 0,
+    pending: 0,
+    pendingAuthCount: 0,
+    authorizedOnlyCount: 0,
+    captureRequestedCount: 0,
+    unknownCount: 0,
+    failed: 0,
+    cancelled: 0,
+    refunded: 0,
+    mockCount: 0,
+    totalRevenue: 0,
+  });
+  const isMockPayment = (payment) =>
+    Boolean(
+      payment?.isMock ||
+      payment?.rawResponse?.isMock ||
+      /^hc_\d{10,}/.test(String(payment?.hostedCheckoutId || '')) ||
+      String(payment?.transactionId || '').startsWith('txn_sim_')
+    );
+  const getPaymentStateBadge = (payment) => {
+    if (isMockPayment(payment)) {
+      return {
+        label: 'MOCK (EXCLUDED)',
+        style: { background: 'rgba(168,85,247,0.18)', color: '#d8b4fe', border: '1px solid rgba(168,85,247,0.4)' },
+      };
+    }
+    const state = payment?.paymentState || (payment?.status === 'SUCCESS' ? 'CAPTURED' : payment?.status);
+    if (state === 'CAPTURED' || payment?.status === 'SUCCESS') {
+      return {
+        label: 'CAPTURED · SETTLEMENT NOT CONFIRMED BY API',
+        style: { background: 'rgba(59,130,246,0.16)', color: '#93c5fd', border: '1px solid rgba(59,130,246,0.4)' },
+      };
+    }
+    if (state === 'AUTHORIZED') {
+      return {
+        label: 'AUTHORIZED (NOT CAPTURED)',
+        style: { background: 'rgba(245,158,11,0.18)', color: '#fcd34d', border: '1px solid rgba(245,158,11,0.4)' },
+      };
+    }
+    if (state === 'CAPTURE_REQUESTED') {
+      return {
+        label: 'CAPTURE REQUESTED',
+        style: { background: 'rgba(245,158,11,0.18)', color: '#fcd34d', border: '1px solid rgba(245,158,11,0.4)' },
+      };
+    }
+    if (state === 'PENDING_AUTHENTICATION') {
+      return {
+        label: '3DS PENDING',
+        style: { background: 'rgba(245,158,11,0.18)', color: '#fcd34d', border: '1px solid rgba(245,158,11,0.4)' },
+      };
+    }
+    if (state === 'UNKNOWN' || payment?.status === 'UNKNOWN') {
+      return {
+        label: 'UNKNOWN (REVIEW)',
+        style: { background: 'rgba(244,63,94,0.18)', color: '#fda4af', border: '1px solid rgba(244,63,94,0.4)' },
+      };
+    }
+    return null;
+  };
+  const getProductLabel = (pid) => {
+    const map = { 1: 'Visa (1)', 2: 'Amex (2)', 3: 'Mastercard (3)', 56: 'UnionPay (56)', 125: 'JCB (125)', 128: 'Discover (128)', 132: 'Diners (132)' };
+    return pid ? (map[Number(pid)] || `Product ${pid}`) : 'N/A';
+  };
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
@@ -168,11 +232,12 @@ const AdminPayments = () => {
         {/* Stats */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {[
-            { label: 'Total Transactions', value: Number(stats.total || 0).toLocaleString('en-AU'), subtitle: 'All time payment attempts', icon: CreditCard, color: '#60a5fa' },
-            { label: 'Total Revenue', value: formatCurrency(stats.totalRevenue), subtitle: 'Total payment amount', icon: ShieldCheck, color: GREEN, highlight: true },
-            { label: 'Successful', value: Number(stats.success || 0).toLocaleString('en-AU'), subtitle: 'Completed transactions', icon: CheckCircle2, color: '#34d399' },
-            { label: 'Pending', value: Number(stats.pending || 0).toLocaleString('en-AU'), subtitle: 'Awaiting checkout response', icon: RefreshCw, color: '#f59e0b' },
-            { label: 'Failed / Cancelled', value: Number((stats.failed || 0) + (stats.cancelled || 0)).toLocaleString('en-AU'), subtitle: 'Declined or cancelled orders', icon: XCircle, color: '#f87171' },
+            { label: 'Total Transactions', value: Number(stats.total || 0).toLocaleString('en-AU'), subtitle: `${Number(stats.mockCount || 0)} mock/simulated excluded from totals`, icon: CreditCard, color: '#60a5fa' },
+            { label: 'Captured Amount (Gateway)', value: formatCurrency(stats.totalRevenue), subtitle: 'Gateway CAPTURED only · Bank settlement not confirmed by API', icon: ShieldCheck, color: GREEN, highlight: true },
+            { label: 'Captured (SUCCESS)', value: Number(stats.success || 0).toLocaleString('en-AU'), subtitle: 'Real captured gateway payments (non-mock)', icon: CheckCircle2, color: '#34d399' },
+            { label: 'Pending / Auth / 3DS', value: Number(stats.pending || 0).toLocaleString('en-AU'), subtitle: `Auth-only: ${stats.authorizedOnlyCount || 0} · CapReq: ${stats.captureRequestedCount || 0} · 3DS: ${stats.pendingAuthCount || 0}`, icon: RefreshCw, color: '#f59e0b' },
+            { label: 'Unknown / Review', value: Number(stats.unknownCount || 0).toLocaleString('en-AU'), subtitle: 'Ambiguous gateway status needing verification', icon: AlertTriangle, color: '#fb7185' },
+            { label: 'Failed / Cancelled / Ref', value: Number((stats.failed || 0) + (stats.cancelled || 0) + (stats.refunded || 0)).toLocaleString('en-AU'), subtitle: `Failed: ${stats.failed || 0} · Cancelled: ${stats.cancelled || 0} · Refunded: ${stats.refunded || 0}`, icon: XCircle, color: '#f87171' },
           ].map((stat, i) => (
             <motion.div
               key={stat.label}
@@ -247,11 +312,16 @@ const AdminPayments = () => {
                 className="bg-transparent text-white text-xs sm:text-sm focus:outline-none cursor-pointer w-full sm:w-auto"
               >
                 <option value="" style={{ background: NAVY }}>All Statuses</option>
-                <option value="SUCCESS" style={{ background: NAVY }}>SUCCESS</option>
+                <option value="SUCCESS" style={{ background: NAVY }}>CAPTURED / SUCCESS</option>
                 <option value="PENDING" style={{ background: NAVY }}>PENDING</option>
+                <option value="PENDING_AUTHENTICATION" style={{ background: NAVY }}>PENDING_AUTHENTICATION (3DS)</option>
+                <option value="AUTHORIZED" style={{ background: NAVY }}>AUTHORIZED (Not Captured)</option>
+                <option value="CAPTURE_REQUESTED" style={{ background: NAVY }}>CAPTURE_REQUESTED</option>
+                <option value="UNKNOWN" style={{ background: NAVY }}>UNKNOWN</option>
                 <option value="FAILED" style={{ background: NAVY }}>FAILED</option>
                 <option value="CANCELLED" style={{ background: NAVY }}>CANCELLED</option>
                 <option value="REFUNDED" style={{ background: NAVY }}>REFUNDED</option>
+                <option value="MOCK" style={{ background: NAVY }}>MOCK (Simulated)</option>
               </select>
             </div>
 
@@ -346,7 +416,9 @@ const AdminPayments = () => {
                                 ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
                                 : payment.status === 'CANCELLED'
                                   ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
-                                  : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
+                                  : payment.status === 'REFUNDED'
+                                    ? { background: 'rgba(148,163,184,0.2)', color: '#cbd5e1', border: '1px solid rgba(148,163,184,0.35)' }
+                                    : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
                           }
                         >
                           {payment.status}
@@ -356,6 +428,14 @@ const AdminPayments = () => {
                             &gt;15m
                           </span>
                         )}
+                        {(() => {
+                          const badge = getPaymentStateBadge(payment);
+                          return badge ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold" style={badge.style}>
+                              {badge.label}
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                       <span className="text-base sm:text-lg font-black text-emerald-400">
                         ${payment.amount?.toLocaleString('en-AU')} {payment.currency}
@@ -498,7 +578,9 @@ const AdminPayments = () => {
                                 ? { background: 'rgba(245,158,11,0.15)', color: '#fbbf24', border: '1px solid rgba(245,158,11,0.3)' }
                                 : payment.status === 'CANCELLED'
                                   ? { background: 'rgba(251,146,60,0.15)', color: '#fb923c', border: '1px solid rgba(251,146,60,0.3)' }
-                                  : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
+                                  : payment.status === 'REFUNDED'
+                                    ? { background: 'rgba(148,163,184,0.2)', color: '#cbd5e1', border: '1px solid rgba(148,163,184,0.35)' }
+                                    : { background: 'rgba(248,113,113,0.15)', color: '#f87171', border: '1px solid rgba(248,113,113,0.3)' }
                           }
                         >
                           {payment.status}
@@ -512,6 +594,14 @@ const AdminPayments = () => {
                           </span>
                         )}
                       </div>
+                      {(() => {
+                        const badge = getPaymentStateBadge(payment);
+                        return badge ? (
+                          <span className="inline-block mt-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold" style={badge.style}>
+                            {badge.label}
+                          </span>
+                        ) : null;
+                      })()}
                       {payment.gatewayStatus && (
                         <span className="block text-[10px] font-mono text-white/45 mt-1">{payment.gatewayStatus}</span>
                       )}
@@ -614,7 +704,7 @@ const AdminPayments = () => {
               <div className="p-4 sm:p-6 overflow-y-auto space-y-4 text-slate-800 text-xs sm:text-sm">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                    <span className="text-[11px] sm:text-xs text-slate-400 font-bold uppercase">Status</span>
+                    <span className="text-[11px] sm:text-xs text-slate-400 font-bold uppercase">Status &amp; State</span>
                     <p
                       className="font-extrabold text-sm sm:text-base mt-1"
                       style={{
@@ -626,7 +716,14 @@ const AdminPayments = () => {
                               : '#d97706',
                       }}
                     >
-                      {selectedPayment.status}
+                      {selectedPayment.status} ({selectedPayment.paymentState || selectedPayment.status})
+                    </p>
+                    <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                      {isMockPayment(selectedPayment)
+                        ? 'Simulated / Mock (not a real payment)'
+                        : selectedPayment.status === 'SUCCESS'
+                          ? 'Gateway Captured (bank payout settlement not confirmed by API)'
+                          : 'Not captured'}
                     </p>
                   </div>
                   <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
@@ -650,9 +747,20 @@ const AdminPayments = () => {
                   <p><strong>Project / Ref No:</strong> <span className="font-mono text-xs bg-blue-50 text-[#003b73] px-2 py-0.5 rounded font-bold break-all">{selectedPayment.projectNumber || selectedPayment.orderId}</span></p>
                   <p><strong>Hosted Checkout ID:</strong> <span className="font-mono text-[11px] sm:text-xs bg-slate-100 p-1 rounded break-all inline-block max-w-full">{selectedPayment.hostedCheckoutId || 'N/A'}</span></p>
                   <p><strong>Transaction ID:</strong> <span className="font-mono text-[11px] sm:text-xs bg-slate-100 p-1 rounded break-all inline-block max-w-full">{selectedPayment.transactionId || 'N/A'}</span></p>
-                  <p><strong>ANZ Gateway Status:</strong> <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">{selectedPayment.gatewayStatus || 'N/A'}</span></p>
+                  <p><strong>ANZ Gateway Status:</strong> <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">{selectedPayment.gatewayStatus || 'N/A'}{selectedPayment.gatewayStatusCode ? ` (code ${selectedPayment.gatewayStatusCode})` : ''}</span></p>
+                  <p><strong>Card Scheme / Product:</strong> {getProductLabel(selectedPayment.paymentProductId)} {selectedPayment.authorizationCode ? `· AuthCode: ${selectedPayment.authorizationCode}` : ''}</p>
+                  <p><strong>3-D Secure:</strong> {selectedPayment.threeDSecureStatus ? `status=${selectedPayment.threeDSecureStatus}${selectedPayment.threeDSecureFlow ? ` (${selectedPayment.threeDSecureFlow})` : ''}` : 'N/A'}</p>
+                  <p><strong>Captured Flag / Acquired Amount:</strong> {selectedPayment.isCaptured ? 'Yes (Gateway Captured)' : 'No'} {selectedPayment.acquiredAmountInCents !== null && selectedPayment.acquiredAmountInCents !== undefined ? `· ${(Number(selectedPayment.acquiredAmountInCents) / 100).toFixed(2)} ${selectedPayment.currency}` : ''}</p>
                   <p><strong>Last Verified At:</strong> {formatDate(selectedPayment.lastVerifiedAt)}</p>
                   <p><strong>Confirmation Email Sent:</strong> {selectedPayment.confirmationEmailSent ? 'Yes' : 'No'}</p>
+                  {selectedPayment.requiresManualReview && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                      Manual Review Required: {selectedPayment.manualReviewReason || 'Exceeded 72h reconciliation or ambiguous reference check.'}
+                    </div>
+                  )}
+                  {Array.isArray(selectedPayment.relatedTransactionIds) && selectedPayment.relatedTransactionIds.length > 1 && (
+                    <p><strong>Related Worldline IDs:</strong> <span className="font-mono text-[11px] bg-slate-100 px-1.5 py-0.5 rounded break-all">{selectedPayment.relatedTransactionIds.join(', ')}</span></p>
+                  )}
                   {selectedPayment.lastGatewayError && (
                     <p className="text-rose-600"><strong>Last Gateway Error:</strong> {selectedPayment.lastGatewayError}</p>
                   )}
@@ -661,11 +769,10 @@ const AdminPayments = () => {
 
                 {syncFeedback && (
                   <div
-                    className={`p-3 rounded-xl text-xs font-semibold border ${
-                      syncFeedback.type === 'success'
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                        : 'bg-rose-50 border-rose-200 text-rose-700'
-                    }`}
+                    className={`p-3 rounded-xl text-xs font-semibold border ${syncFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                      : 'bg-rose-50 border-rose-200 text-rose-700'
+                      }`}
                   >
                     {syncFeedback.text}
                   </div>

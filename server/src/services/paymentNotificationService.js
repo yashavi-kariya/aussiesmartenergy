@@ -1,12 +1,17 @@
 import Payment from '../models/Payment.js';
 
 let customNotificationSender = null;
+const recentAdminAlertTimestamps = new Map();
+
+const LONG_PENDING_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const CRITICAL_ALERT_COOLDOWN_MS = 15 * 60 * 1000;
 
 /**
  * Test-only hook to intercept email/alert dispatches without external network calls.
  */
 export const __setNotificationSenderForTests = (senderFn) => {
     customNotificationSender = senderFn;
+    recentAdminAlertTimestamps.clear();
 };
 
 const getEmailProviderConfig = () => {
@@ -163,11 +168,15 @@ export const notifyCustomerPaymentSuccess = async (payment) => {
 };
 
 /**
- * Optionally notify admin on FAILED or long-PENDING (>15 min) payments (at most once per payment).
+ * Notify admin about payment anomalies or status changes with strict per-payment & per-reason throttling:
+ * - LONG_PENDING_15M is throttled (at most once per 24h / once per payment) so 3-minute cron ticks never spam.
+ * - Critical status-change or security alerts (FAILED, REVERSED, AMOUNT_MISMATCH, REFERENCE_MISMATCH, MANUAL_REVIEW_72H)
+ *   remain independent of LONG_PENDING_15M so important alerts are never silenced.
+ * - Failed email delivery never rejects or alters payment.status.
  */
 export const notifyAdminPaymentAlert = async (payment, reason = 'FAILED') => {
-    if (!payment || payment.adminAlertSentAt) {
-        return { sent: false };
+    if (!payment || !payment._id) {
+        return { sent: false, reason: 'invalid_payment' };
     }
 
     const config = getEmailProviderConfig();
@@ -175,18 +184,65 @@ export const notifyAdminPaymentAlert = async (payment, reason = 'FAILED') => {
         return { sent: false, reason: 'no_admin_transport_configured' };
     }
 
+    const paymentId = String(payment._id);
+    const normalizedReason = String(reason || 'FAILED').trim().toUpperCase();
+    const isLongPending = normalizedReason === 'LONG_PENDING_15M';
+    const cooldownMs = isLongPending ? LONG_PENDING_COOLDOWN_MS : CRITICAL_ALERT_COOLDOWN_MS;
+    const now = new Date();
+    const nowMs = now.getTime();
+    const cacheKey = `${paymentId}:${normalizedReason}`;
+
+    const cachedAt = recentAdminAlertTimestamps.get(cacheKey);
+    if (cachedAt && nowMs - cachedAt < cooldownMs) {
+        return { sent: false, throttled: true, reason: 'throttled_in_memory' };
+    }
+
+    if (isLongPending && payment.longPendingAlertSentAt) {
+        const lastLongPendingMs = new Date(payment.longPendingAlertSentAt).getTime();
+        if (Number.isFinite(lastLongPendingMs) && nowMs - lastLongPendingMs < cooldownMs) {
+            return { sent: false, throttled: true, reason: 'long_pending_already_sent' };
+        }
+    }
+
+    const existingReasonTs = payment.adminAlertCooldowns?.[normalizedReason];
+    if (existingReasonTs) {
+        const lastReasonMs = new Date(existingReasonTs).getTime();
+        if (Number.isFinite(lastReasonMs) && nowMs - lastReasonMs < cooldownMs) {
+            return { sent: false, throttled: true, reason: 'reason_cooldown_active' };
+        }
+    }
+
+    const cutoffDate = new Date(nowMs - cooldownMs);
+    const cooldownField = `adminAlertCooldowns.${normalizedReason}`;
+    const claimFilter = isLongPending
+        ? {
+            _id: payment._id,
+            $or: [{ longPendingAlertSentAt: null }, { longPendingAlertSentAt: { $lte: cutoffDate } }],
+        }
+        : {
+            _id: payment._id,
+            $or: [{ [cooldownField]: null }, { [cooldownField]: { $lte: cutoffDate } }],
+        };
+
+    const claimUpdate = isLongPending
+        ? { longPendingAlertSentAt: now, adminAlertSentAt: now, [cooldownField]: now }
+        : { adminAlertSentAt: now, [cooldownField]: now };
+
+    recentAdminAlertTimestamps.set(cacheKey, nowMs);
+
     const claimed = await Payment.findOneAndUpdate(
-        { _id: payment._id, adminAlertSentAt: null },
-        { $set: { adminAlertSentAt: new Date() } },
+        claimFilter,
+        { $set: claimUpdate },
         { new: true }
-    );
+    ).catch(() => null);
+
     if (!claimed) {
-        return { sent: false };
+        return { sent: false, throttled: true, reason: 'already_claimed_or_throttled' };
     }
 
     const target = config.adminEmail || 'admin-alert';
-    const subject = `[Payment Alert: ${reason}] ${claimed.orderId} ($${claimed.amount} ${claimed.currency})`;
-    const text = `Payment ${claimed.orderId} (${claimed.status}) triggered alert: ${reason}. Gateway status: ${claimed.gatewayStatus || 'N/A'}. Error: ${claimed.lastGatewayError || 'None'}.`;
+    const subject = `[Payment Alert: ${normalizedReason}] ${claimed.orderId} ($${claimed.amount} ${claimed.currency})`;
+    const text = `Payment ${claimed.orderId} (${claimed.status}) triggered alert: ${normalizedReason}. Gateway status: ${claimed.gatewayStatus || 'N/A'}. Error: ${claimed.lastGatewayError || 'None'}.`;
 
     try {
         await dispatchEmailPayload({
@@ -196,7 +252,7 @@ export const notifyAdminPaymentAlert = async (payment, reason = 'FAILED') => {
             html: `<p>${text}</p>`,
             metadata: {
                 type: 'admin_payment_alert',
-                reason,
+                reason: normalizedReason,
                 paymentId: String(claimed._id),
                 orderId: claimed.orderId,
                 status: claimed.status,
@@ -204,6 +260,11 @@ export const notifyAdminPaymentAlert = async (payment, reason = 'FAILED') => {
         });
         return { sent: true };
     } catch (err) {
+        recentAdminAlertTimestamps.delete(cacheKey);
+        const rollbackSet = isLongPending
+            ? { longPendingAlertSentAt: null, [cooldownField]: null }
+            : { [cooldownField]: null };
+        await Payment.findOneAndUpdate({ _id: claimed._id }, { $set: rollbackSet }).catch(() => {});
         console.warn(`⚠️ [PaymentNotification] Admin alert dispatch warning for ${claimed.orderId}:`, err.message);
         return { sent: false, error: err.message };
     }

@@ -16,6 +16,126 @@ export const isDatabaseConnected = () => {
 };
 
 /**
+ * Safely extract only the MongoDB database name without credentials or full connection string.
+ */
+export const extractMongoDbName = (mongoUri = '') => {
+    const raw = String(mongoUri || '').trim();
+    if (!raw) return '';
+    try {
+        const normalized = raw
+            .replace(/^mongodb\+srv:\/\//i, 'https://')
+            .replace(/^mongodb:\/\//i, 'http://');
+        const parsed = new URL(normalized);
+        return parsed.pathname.replace(/^\/+/, '').split('/')[0] || '';
+    } catch {
+        const match = raw.match(/^mongodb(?:\+srv)?:\/\/[^/]+\/([^/?]+)/i);
+        return match ? match[1] : '';
+    }
+};
+
+/**
+ * Detect whether the server is running in local development (never triggers on Render).
+ */
+export const isLocalRuntimeEnvironment = () => {
+    const isRender = Boolean(
+        process.env.RENDER ||
+        process.env.RENDER_SERVICE_ID ||
+        process.env.RENDER_INSTANCE_ID
+    );
+    if (isRender) return false;
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    const frontendUrl = String(process.env.FRONTEND_URL || '').trim().toLowerCase();
+    return nodeEnv !== 'production' || frontendUrl.includes('localhost') || frontendUrl.includes('127.0.0.1');
+};
+
+/**
+ * Enforce strict isolation in local development so local runs can never connect to
+ * production `aussieDB` or activate production ANZ Worldline credentials/endpoint.
+ */
+export const assertLocalEnvironmentIsolation = () => {
+    if (!isLocalRuntimeEnvironment()) {
+        return { enforced: false, environment: 'production' };
+    }
+
+    const errors = [];
+    const dbName = extractMongoDbName(process.env.MONGODB_URI);
+    if (!dbName || dbName === 'aussieDB' || dbName !== 'aussieDB_test') {
+        errors.push(
+            `MongoDB database must be 'aussieDB_test' in local development (found '${dbName || 'unset'}'). Production 'aussieDB' is blocked.`
+        );
+    }
+
+    const nodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+    const paymentMode = String(process.env.PAYMENT_MODE || '').trim().toLowerCase();
+    const anzEnvs = [
+        process.env.ANZ_ENVIRONMENT,
+        process.env.ANZ_ENV,
+        process.env.ANZ_WORLDLINE_ENVIRONMENT,
+    ]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean);
+    const anzEnv = anzEnvs[0] || '';
+    const anzEndpoint = String(process.env.ANZ_API_ENDPOINT || process.env.ANZ_WORLDLINE_API_ENDPOINT || '')
+        .trim()
+        .replace(/^https?:\/\//i, '')
+        .replace(/\/.*$/, '')
+        .toLowerCase();
+
+    if (
+        nodeEnv === 'production' ||
+        paymentMode === 'production' ||
+        anzEnvs.some((e) => e === 'production' || e === 'prod')
+    ) {
+        errors.push(
+            `Production mode flags cannot be active locally (NODE_ENV='${nodeEnv || 'unset'}', PAYMENT_MODE='${paymentMode || 'unset'}', ANZ_ENVIRONMENT='${anzEnv || 'unset'}').`
+        );
+    }
+
+    if (anzEndpoint !== 'payment.preprod.anzworldline-solutions.com.au') {
+        errors.push(
+            `ANZ API endpoint must be the sandbox/preprod host 'payment.preprod.anzworldline-solutions.com.au' in local development (found '${anzEndpoint || 'unset'}').`
+        );
+    }
+
+    if (!process.env.ANZ_MERCHANT_ID || !process.env.ANZ_API_KEY || !process.env.ANZ_API_SECRET) {
+        errors.push('Active ANZ sandbox testing credentials must be set in local server/.env.');
+    }
+
+    if (errors.length > 0) {
+        const message = `[Local Isolation Guard] Startup blocked to protect production:\n - ${errors.join('\n - ')}`;
+        const err = new Error(message);
+        err.code = 'LOCAL_ISOLATION_VIOLATION';
+        throw err;
+    }
+
+    return {
+        enforced: true,
+        environment: 'local',
+        databaseName: dbName,
+        anzHost: anzEndpoint,
+        paymentMode: paymentMode || anzEnv || 'sandbox',
+    };
+};
+
+/**
+ * Detect transient MongoDB / Mongoose connection errors during an active request.
+ */
+export const isDatabaseConnectionError = (err) => {
+    if (!err) return false;
+    if (!isDatabaseConnected()) return true;
+    const name = String(err.name || '');
+    const msg = String(err.message || '');
+    return (
+        name === 'MongoNetworkError' ||
+        name === 'MongoServerSelectionError' ||
+        name === 'MongoNotConnectedError' ||
+        name === 'MongooseServerSelectionError' ||
+        name === 'MongoWaitQueueTimeoutError' ||
+        /Topology is closed|Client must be connected|ECONNREFUSED|ECONNRESET|ETIMEDOUT|buffering timed out/i.test(msg)
+    );
+};
+
+/**
  * Test-only hook for mocked offline integration tests.
  */
 export const __setDatabaseReadyForTests = (ready) => {
@@ -54,7 +174,7 @@ const scheduleReconnect = (baseDelayMs = 5000, maxDelayMs = 30000) => {
     console.warn(`Scheduling MongoDB reconnect in ${Math.round(delay / 1000)}s...`);
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        attemptConnect({ baseDelayMs, maxDelayMs }).catch(() => {});
+        attemptConnect({ baseDelayMs, maxDelayMs }).catch(() => { });
     }, delay);
 
     if (typeof reconnectTimer.unref === 'function') {
@@ -108,14 +228,17 @@ const attemptConnect = async ({ baseDelayMs = 5000, maxDelayMs = 30000 } = {}) =
         return connectInFlight;
     }
 
+    // Enforce local environment safety check before attempting DB connection
+    assertLocalEnvironmentIsolation();
+
     // Read MongoDB connection details from the environment with a local fallback.
-    const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/aussiesmartenergy';
+    const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/aussieDB_test';
+    const targetDbName = extractMongoDbName(mongoUri) || '(default)';
 
     connectInFlight = (async () => {
         try {
-            // Mask credentials before logging so secrets never appear in Render logs.
-            const maskedUri = mongoUri.replace(/:([^:@]+)@/, ':****@');
-            console.log(`Connecting to MongoDB: ${maskedUri}`);
+            // Log only the safe database name — never print passwords or full connection strings.
+            console.log(`Connecting to MongoDB database: ${targetDbName}`);
 
             // Open the Mongoose connection without running any application queries.
             await mongoose.connect(mongoUri, {
@@ -124,7 +247,8 @@ const attemptConnect = async ({ baseDelayMs = 5000, maxDelayMs = 30000 } = {}) =
 
             clearReconnectTimer();
             currentBackoffMs = baseDelayMs;
-            console.log('MongoDB connected successfully');
+            const connectedDbName = mongoose.connection?.name || targetDbName;
+            console.log(`MongoDB connected successfully (database: ${connectedDbName})`);
             if (typeof onConnectedCallback === 'function') {
                 onConnectedCallback();
             }

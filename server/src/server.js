@@ -4,7 +4,10 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import connectDB, { requireDatabaseReady } from './config/db.js';
+import connectDB, {
+    requireDatabaseReady,
+    assertLocalEnvironmentIsolation,
+} from './config/db.js';
 import enquiryRoutes from './routes/enquiryRoutes.js';
 import projectRoutes from './routes/projectRoutes.js';
 import reviewRoutes from './routes/reviewRoutes.js';
@@ -52,21 +55,28 @@ const allowedOrigins = [
 
 app.use(cors({
     origin: (origin, callback) => {
-        // Allow requests with no origin (mobile apps, Postman, curl)
-        if (!origin) return callback(null, true);
+        // Allow requests with no Origin or 'null' origin (mobile WebViews, 3DS redirects, server-to-server webhooks, curl)
+        if (!origin || origin === 'null') return callback(null, true);
         if (allowedOrigins.includes(origin)) return callback(null, true);
-        return callback(null, true);
+        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return callback(null, true);
+        if (/^https:\/\/[a-z0-9-]+--?aussiesmartenergy[a-z0-9-]*\.vercel\.app$/i.test(origin)) return callback(null, true);
+        return callback(new Error(`CORS origin not allowed: ${origin}`));
     },
     credentials: true,
 }));
 app.use(morgan('dev'));
-app.use(express.json({
-    verify: (req, _res, buf) => {
-        if (req.originalUrl && req.originalUrl.startsWith('/api/payments/webhook')) {
-            req.rawBody = buf;
+// Preserve exact raw bytes for ANZ Worldline webhook HMAC-SHA256 verification before JSON parsing
+app.use(
+    '/api/payments/webhook',
+    express.raw({ type: '*/*' }),
+    (req, _res, next) => {
+        if (Buffer.isBuffer(req.body)) {
+            req.rawBody = req.body;
         }
-    },
-}));
+        next();
+    }
+);
+app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Dynamic Technical SEO Routes (served before static files so search engines receive live XML/TXT)
@@ -181,12 +191,25 @@ if (fs.existsSync(clientDistDir)) {
 app.use(notFound);
 app.use(errorHandler);
 
-import { verifyAnzWorldlineConfig } from './services/anzWorldlineService.js';
+import { assertValidAnzStartupConfig } from './services/anzWorldlineService.js';
+
+// Fail fast in local development if production DB (`aussieDB`) or live ANZ credentials/endpoint are active
+try {
+    const isolation = assertLocalEnvironmentIsolation();
+    if (isolation.enforced) {
+        console.log(
+            `🛡️ [Local Isolation Verified] Database: ${isolation.databaseName} | Mode: ${isolation.paymentMode} | ANZ Host: ${isolation.anzHost}`
+        );
+    }
+    assertValidAnzStartupConfig();
+} catch (startupErr) {
+    console.error(`❌ ${startupErr.message}`);
+    process.exit(1);
+}
 
 // Start accepting HTTP traffic immediately so liveness checks work during startup.
 app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
-    verifyAnzWorldlineConfig();
 });
 
 // Connect to MongoDB after HTTP starts; background jobs start only once DB is ready.

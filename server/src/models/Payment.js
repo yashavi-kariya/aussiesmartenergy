@@ -39,14 +39,82 @@ const paymentSchema = new mongoose.Schema(
         },
         status: {
             type: String,
-            enum: ['PENDING', 'SUCCESS', 'FAILED', 'CANCELLED', 'REFUNDED'],
+            enum: ['PENDING', 'PENDING_AUTHENTICATION', 'AUTHORIZED', 'CAPTURE_REQUESTED', 'CAPTURED', 'SUCCESS', 'FAILED', 'CANCELLED', 'UNKNOWN', 'REFUNDED'],
             default: 'PENDING',
             index: true,
+        },
+        paymentState: {
+            type: String,
+            enum: ['PENDING', 'PENDING_AUTHENTICATION', 'AUTHORIZED', 'CAPTURE_REQUESTED', 'CAPTURED', 'FAILED', 'CANCELLED', 'UNKNOWN', 'REFUNDED'],
+            default: 'PENDING',
+            index: true,
+        },
+        isCaptured: {
+            type: Boolean,
+            default: false,
+            index: true,
+        },
+        isMock: {
+            type: Boolean,
+            default: false,
+            index: true,
+        },
+        gatewayEnvironment: {
+            type: String,
+            enum: ['production', 'sandbox', 'simulation', ''],
+            default: '',
+        },
+        gatewayStatusCode: {
+            type: Number,
+            default: null,
+        },
+        acquiredAmountInCents: {
+            type: Number,
+            default: null,
+        },
+        threeDSecureStatus: {
+            type: String,
+            default: '',
+            trim: true,
+        },
+        threeDSecureFlow: {
+            type: String,
+            default: '',
+            trim: true,
+        },
+        authorizationCode: {
+            type: String,
+            default: '',
+            trim: true,
+        },
+        paymentProductId: {
+            type: Number,
+            default: null,
         },
         transactionId: {
             type: String,
             default: '',
             trim: true,
+        },
+        relatedTransactionIds: {
+            type: [String],
+            default: [],
+            index: true,
+        },
+        operationHistory: {
+            type: [
+                {
+                    _id: false,
+                    operationId: { type: String, default: '', trim: true },
+                    status: { type: String, default: '', trim: true },
+                    statusCode: { type: Number, default: null },
+                    statusCategory: { type: String, default: '', trim: true },
+                    amountInCents: { type: Number, default: null },
+                    source: { type: String, default: '', trim: true },
+                    recordedAt: { type: Date, default: Date.now },
+                },
+            ],
+            default: [],
         },
         hostedCheckoutId: {
             type: String,
@@ -99,6 +167,39 @@ const paymentSchema = new mongoose.Schema(
             default: null,
         },
         adminAlertSentAt: {
+            type: Date,
+            default: null,
+        },
+        longPendingAlertSentAt: {
+            type: Date,
+            default: null,
+        },
+        adminAlertCooldowns: {
+            type: mongoose.Schema.Types.Mixed,
+            default: {},
+        },
+        checkoutCreationInProgress: {
+            type: Boolean,
+            default: false,
+        },
+        checkoutCreationStartedAt: {
+            type: Date,
+            default: null,
+        },
+        requiresManualReview: {
+            type: Boolean,
+            default: false,
+            index: true,
+        },
+        manualReviewReason: {
+            type: String,
+            default: '',
+        },
+        flaggedForReviewAt: {
+            type: Date,
+            default: null,
+        },
+        finalReconciliationCheckedAt: {
             type: Date,
             default: null,
         },
